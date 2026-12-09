@@ -885,10 +885,75 @@ def kit_models():
     return out
 
 
+# ----------------------------------------------------------------- surfaces (PBR)
+# Every face gets a roughness and a metalness, chosen by the model it belongs to and its
+# part colour. They travel in the second UV set as (1 - roughness, metalness), so a face
+# without them (or a game stand-in box) reads as matte and non-metallic.
+
+METAL = {"#BDBDBD", "#C0C6CC", "#E3E7EA", "#E0E0E0", "#9AA0A6", "#B0BEC5", "#A0A6AD", "#8E9AA6", "#4A4F57",
+         "#C9CDD2", "#A8AAB0", "#9A9CA3", "#8A8F96", "#7D7F86", "#7A7F87", "#6A6F76", "#5A5F66", "#3A3F47",
+         "#90A4AE", "#B0B4BA", "#6D7A8A", "#8A939C"}
+GLASS = {"#BFE6FF", "#BFE3FF", "#7FC8FF", "#D8EEF5"}
+CERAMIC = {"#F5F3EC", "#D9D4C7", "#F5F5F5", "#F5F5F0", "#E8E2D0", "#FFFFFF"}
+RUBBER = {"#1B1B1B", "#2B2B2B", "#212121", "#1A1A1A", "#2E2E2E"}
+APPLIANCE = ("furn_grill", "furn_kawali", "furn_kaldero", "furn_steamer", "furn_chiller", "counter_steel", "int_fan", "int_fluoro")
+PLASTIC = ("furn_table_plastic", "furn_monobloc", "furn_stool", "prop_water_jug", "prop_wash_basin", "prop_cooler", "int_candy_jars")
+FABRIC = ("parasol_", "tent_", "flag_", "umbrella", "int_banig", "int_laundry", "stall_clothes", "puso")
+
+
+def surface(key, col):
+    """(roughness, metalness) of a face of model `key` painted `col`."""
+    c = col.upper()
+    if key.startswith("chr_"):
+        if c == DARK:
+            return 0.15, 0.0  # wet eyes
+        if key in ("chr_head", "chr_hand", "chr_blink"):
+            return 0.55, 0.0  # skin
+        if key.startswith("chr_hair"):
+            return 0.5, 0.0
+        if c in RUBBER:
+            return 0.5, 0.0  # shoes
+        return 0.88, 0.0  # cloth
+    if key.startswith(("dish_", "food_raw_")):
+        if c in CERAMIC:
+            return 0.2, 0.0
+        if c in METAL:
+            return 0.3, 1.0  # spoons, forks, skewer tips
+        return 0.42, 0.0  # moist, glossy food
+    if c in GLASS:
+        return 0.06, 0.0
+    if key.startswith("veh_"):
+        if c in METAL:
+            return 0.18, 1.0  # chrome
+        if c in RUBBER:
+            return 0.85, 0.0  # tyres, seats
+        return 0.3, 0.0  # lacquered paint
+    if key.startswith(APPLIANCE):
+        if c in METAL or c == "#8C8C8C":
+            return 0.3, 1.0  # stainless steel pots and trims
+        if c == "#2B2B2B":
+            return 0.45, 0.8  # seasoned cast-iron woks
+        if c in ("#3A3A3A", "#3B3B3B", "#4A4A4A"):
+            return 0.55, 0.5  # blackened steel bodies
+        if c == "#F2B134":
+            return 0.3, 1.0  # brass trim (deluxe)
+        if c == "#E8B04A":
+            return 0.1, 0.0  # hot oil
+    if key.startswith(PLASTIC):
+        return 0.38, 0.0
+    if c in METAL:
+        return 0.45, 0.85  # poles, frames, fixtures
+    if key.startswith(FABRIC):
+        return 0.92, 0.0
+    if key.startswith("bw_"):
+        return 0.9, 0.0  # painted plaster and concrete
+    return 0.8, 0.0
+
+
 # ----------------------------------------------------------------- export
 
 
-def mesh_from(bm, colors, name, keep_glow):
+def mesh_from(bm, colors, name, keep_glow, key=""):
     """Copy of bm with only glow (or only non-glow) faces, colours baked per corner."""
     bm2 = bm.copy()
     drop = [f for f in bm2.faces if (colors[f.material_index] in GLOW) != keep_glow]
@@ -908,6 +973,24 @@ def mesh_from(bm, colors, name, keep_glow):
         for _ in poly_.loop_indices:
             data.extend(c)
     attr.data.foreach_set("color", data)
+    # UV 0: box projection in metres (ready for tiling textures). UV 1: the surface
+    # (1 - roughness, metalness); glTF flips V on export, so V is stored as 1 - metalness.
+    surf = [surface(key, c) for c in colors]
+    uv0 = me.uv_layers.new(name="UVMap")
+    uv1 = me.uv_layers.new(name="PBR")
+    d0, d1 = [], []
+    verts, loops = me.vertices, me.loops
+    for poly_ in me.polygons:
+        n = poly_.normal
+        ax = max(range(3), key=lambda i: abs(n[i]))
+        r, mt = surf[poly_.material_index]
+        for li in poly_.loop_indices:
+            co = verts[loops[li].vertex_index].co
+            d0.extend((co.x, co.y) if ax == 2 else (co.y, co.z) if ax == 0 else (co.x, co.z))
+            d1.extend((1.0 - r, 1.0 - mt))
+    uv0.data.foreach_set("uv", d0)
+    uv1.data.foreach_set("uv", d1)
+    me.uv_layers.active_index = 0
     me.color_attributes.active_color = attr
     try:
         me.color_attributes.render_color_index = 0
@@ -931,7 +1014,7 @@ def main():
         pv = Vector(pivot)
         n_model = 0
         for glow in (False, True):
-            me, n = mesh_from(b.bm, b.colors, f"{key}|body{'|glow' if glow else ''}", glow)
+            me, n = mesh_from(b.bm, b.colors, f"{key}|body{'|glow' if glow else ''}", glow, key)
             if me is None:
                 continue
             n_model += n
@@ -946,7 +1029,7 @@ def main():
     path = os.path.abspath(GLB)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     kw = dict(filepath=path, export_format="GLB", use_selection=False, export_yup=True, export_apply=False,
-              export_texcoords=False, export_normals=True, export_animations=False, export_cameras=False,
+              export_texcoords=True, export_normals=True, export_animations=False, export_cameras=False,
               export_lights=False, export_extras=False)
     res = None
     # export_attributes writes the "_sway" wind weights as a custom vertex attribute.

@@ -76,7 +76,7 @@ tools/blender/  Blender generators: build_models.py (3D kit .glb), build_sprites
   * **Characters** (`render/three/chars.ts`): everyone (you, passers-by, vendors, customers) is drawn from 14 blocky Blender parts, one InstancedMesh per part, tinted per instance (skin, shirt, pants, hair, hat). Limbs swing to walk and fold to sit.
   * **Batching:** the static Blender models merge into one solid and one glow mesh per 16-tile band (swaying and rigid pieces together). Facades, glass and characters are instanced, all sign faces share one atlas texture, and all the wires are one line set.
   * **Overlay:** name tags, bubbles and patience rings are drawn on a 2D canvas at projected positions. Passers-by get names from the same Cebuano name list as customers; tags show within 14 m.
-* **Lighting (3D).** A sky dome with drifting procedural clouds and a matching exponential haze follow the clock from afternoon through golden dusk to night. At night, every static light is baked into a glow map on the ground and gets a halo sprite. The 8 lights nearest you become real point lights (grills, headlights and traffic signals included). Bulbs, lanterns and signs are unlit materials that a bloom pass picks up, and embers drift through the air. If frames average over 25 ms, bloom switches off first, then shadows, then the resolution drops to 1×. Turning **Lighting** off in Settings drops bloom and shadows.
+* **Lighting (3D).** A sky dome with drifting procedural clouds and a matching exponential haze follow the clock from afternoon through golden dusk to night. The sun crosses the sky with the clock (high in the south-west at 15:00, setting in the west around 18:10) and draws a disc behind the clouds; after dark the shadows swing to a moon, and stars come out. The same sky is rendered into a prefiltered environment map every 4 s, which lights and reflects off every surface (indoors a neutral room map does that). Materials are physically based (`MeshStandardMaterial`), with roughness and metalness per face from the kit (see `render/three/pbr.ts`), so steel pots, chrome trims, lacquered jeepneys, ceramic plates, dark window panes and the wet street shine while cloth and plaster stay matte. On High, a GTAO ambient-occlusion pass darkens contact areas, the post chain renders with 4× MSAA, and tone mapping is Khronos PBR Neutral. At night, every static light is baked into a glow map on the ground and gets a halo sprite. The 8 lights nearest you become real point lights (grills, headlights and traffic signals included). Bulbs, lanterns and signs are unlit materials that a bloom pass picks up, and embers drift through the air. If frames average over 25 ms, bloom switches off first, then shadows, then the resolution drops to 1×. Turning **Lighting** off in Settings drops bloom and shadows.
 * **Lighting (2D).** A multiply layer in the night colour, with static lights baked per 512 px chunk and up to 80 dynamic lights (grills, headlights, traffic signals).
 * **Living street (3D).**
   * **Food you can see** (`render/three/food3d.ts`): every dish has its own Blender model. Raw skewers, fish or a wok sit on each working appliance and darken as they cook; plates show up on the pass counter, in your hands when carrying (one between both hands, two one per hand) and on the tables in front of seated customers, who lift a spoon now and then. Empty plates stay behind as leftovers.
@@ -96,7 +96,7 @@ tools/blender/  Blender generators: build_models.py (3D kit .glb), build_sprites
   * The first street view after a page load opens with a 6 s crane shot over the roofs. Any key or click skips it.
   * **Graphics** is Auto (adaptive), Low, Medium or High. It sets bloom, shadows, resolution and particle budgets.
   * Buildings more than 35 m from the camera swap their modules for one window-textured facade per face.
-  * A night street at 1280×720 on High measures about 93 draw calls, 0.70M triangles and 5–6 ms a frame. It was 1.93M triangles before the facade swap.
+  * A night street at 1280×720 on High measures about 93 draw calls, 0.70M triangles and 5–6 ms a frame. It was 1.93M triangles before the facade swap. The ambient-occlusion pass renders the scene a second time (for normals and depth), which roughly doubles draw calls and triangles; on a GTX 1060 a night street at 1024×768 went from 4.9 to 5.2 ms a frame (AO itself costs about 1.4 ms).
   * The worst case, a Sinulog night in a downpour, is about 113 draw calls and 8.5 ms.
 * **Save.** localStorage key `merkado_save_v1`, schema `SaveV1` in `src/types.ts`. `migrate()` accepts v0 saves and sanitises every field. Export/import JSON is in Settings.
 
@@ -106,7 +106,7 @@ All world art is modelled procedurally in Python. Nothing is hand-drawn or downl
 
 ### 3D models (`npm run models`)
 
-`build_models.py` writes `public/models/kit.glb`, with one node per model: 166 models, about 78k triangles and 2.9 MB.
+`build_models.py` writes `public/models/kit.glb`, with one node per model: 166 models, about 78k triangles and 5.5 MB.
 
 It adds the 13 dish models (`dish_<id>`), plus:
 * `dish_empty` and `food_raw_<grill|kawali|kaldero|steamer|chiller>`;
@@ -120,7 +120,7 @@ Wind weights are exported as the `_SWAY` vertex attribute.
   * `booth`, `signboard`, `parasol_<orange|red|pink|blue|green|yellow>`, `parol_<gold|red|blue>`, `lantern_red`, `banner_pole`;
   * building modules `bw_wall_plain/heritage/glass`, `bw_glass`, `bw_shopfront`, `bw_shutter`, `bw_cornice`, `bw_corner`, `bw_sign_frame`.
 * **Shared models:** the 2D atlas's stall goods, tents, vehicles, props, furniture and appliances, with one model per thing (no facings, walk frames or oblique shear).
-* Part colours are baked into vertex colours, so the kit draws with two shared materials. Bulbs, coals, lamps, sign faces, parols and lanterns are split into `|glow` meshes, which are drawn unlit and bloom at night.
+* Part colours are baked into vertex colours, so the kit draws with two shared materials. Each face also gets a roughness and metalness, chosen by model and part colour in `surface()` (`build_models.py`), exported in the second UV set as (1 − roughness, metalness). The first UV set is a box projection in metres, ready for tiling textures. Bulbs, coals, lamps, sign faces, parols and lanterns are split into `|glow` meshes, which are drawn unlit and bloom at night.
 * Blender −Y (front) becomes +Z in glTF, which is map south. Every model's origin is its ground anchor (or its pivot, for character parts).
 
 **If `kit.glb` is missing, the 3D view still runs** with box stand-ins, and so does the 2D view without the atlas.

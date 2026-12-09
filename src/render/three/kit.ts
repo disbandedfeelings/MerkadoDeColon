@@ -4,7 +4,11 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { PBR_ATTR, adoptPbr, makePbr } from './pbr';
 import { SWAY_ATTR, hasSway, makeSway } from './wind';
+
+/** Vertex attributes kept when kit meshes are merged or instanced. */
+const KEEP = new Set(['position', 'normal', 'color', 'uv', PBR_ATTR]);
 
 export class Kit {
   ready = false;
@@ -12,15 +16,16 @@ export class Kit {
   version = 0;
   private protos = new Map<string, THREE.Object3D>();
   private sizes = new Map<string, THREE.Box3>();
-  readonly solid = new THREE.MeshLambertMaterial({ vertexColors: true });
+  /** Physically based: roughness and metalness per face come from the kit (see pbr.ts). */
+  readonly solid = makePbr(new THREE.MeshStandardMaterial({ vertexColors: true }));
   readonly glow = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
   /** Same as solid / glow, for meshes with wind weights (parasol tags, parols, laundry). */
-  readonly solidSway = makeSway(new THREE.MeshLambertMaterial({ vertexColors: true }));
+  readonly solidSway = makePbr(makeSway(new THREE.MeshStandardMaterial({ vertexColors: true })));
   readonly glowSway = makeSway(new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }));
-  private ghostSolid = new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.55, depthWrite: false });
+  private ghostSolid = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, transparent: true, opacity: 0.55, depthWrite: false });
   private boxGeo = new THREE.BoxGeometry(1, 1, 1);
   private sphereGeo = new THREE.SphereGeometry(0.5, 12, 8);
-  private mats = new Map<string, THREE.MeshLambertMaterial>();
+  private mats = new Map<string, THREE.MeshStandardMaterial>();
   private geos = new Map<string, THREE.BufferGeometry | null>();
 
   async load(base: string): Promise<boolean> {
@@ -31,6 +36,7 @@ export class Kit {
           const m = o as THREE.Mesh;
           if (!m.isMesh) return;
           const glow = m.name.endsWith('|glow');
+          adoptPbr(m.geometry);
           const sway = hasSway(m.geometry);
           if (!sway && m.geometry.getAttribute(SWAY_ATTR)) m.geometry.deleteAttribute(SWAY_ATTR);
           m.material = glow ? (sway ? this.glowSway : this.glow) : sway ? this.solidSway : this.solid;
@@ -98,7 +104,7 @@ export class Kit {
         const m = o as THREE.Mesh;
         if (!m.isMesh || m.name.endsWith('|glow') !== glow) return;
         const g = m.geometry.clone();
-        for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && name !== 'color') g.deleteAttribute(name);
+        for (const name of Object.keys(g.attributes)) if (!KEEP.has(name)) g.deleteAttribute(name);
         g.applyMatrix4(m.matrixWorld);
         parts.push(g);
       });
@@ -108,10 +114,10 @@ export class Kit {
     return out;
   }
 
-  mat(color: string): THREE.MeshLambertMaterial {
+  mat(color: string): THREE.MeshStandardMaterial {
     let m = this.mats.get(color);
     if (!m) {
-      m = new THREE.MeshLambertMaterial({ color });
+      m = new THREE.MeshStandardMaterial({ color, roughness: 0.85 });
       this.mats.set(color, m);
     }
     return m;
@@ -160,8 +166,8 @@ export class Kit {
       m.castShadow = false;
       if (m.material === this.solid || m.material === this.solidSway) m.material = this.ghostSolid;
       else if (!this.isGlow(m.material as THREE.Material)) {
-        const src = m.material as THREE.MeshLambertMaterial;
-        m.material = new THREE.MeshLambertMaterial({ color: src.color, transparent: true, opacity: 0.55, depthWrite: false });
+        const src = m.material as THREE.MeshStandardMaterial;
+        m.material = new THREE.MeshStandardMaterial({ color: src.color, roughness: 0.8, transparent: true, opacity: 0.55, depthWrite: false });
       }
     });
     return obj;

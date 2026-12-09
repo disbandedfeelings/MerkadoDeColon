@@ -9,6 +9,20 @@ const NIGHT = { top: '#070B22', horizon: '#2A2752', cloud: '#3A3558', shade: '#1
 /** Overcast: what rain blends towards (darker by night via the night blend first). */
 const RAIN = { top: '#5A6370', horizon: '#8C949E', cloud: '#7A828C', shade: '#4E555E' };
 
+/** Direction (unit, three coords: x east, y up, z south) towards the sun at an in-game
+ * hour. December in Cebu (about 10 N): high in the south-west at 15:00, setting a little
+ * south of west around 18:10, below the horizon after. */
+export function sunDirection(hour: number, out = new THREE.Vector3()): THREE.Vector3 {
+  const elev = THREE.MathUtils.degToRad(Math.max(-8, (48 * (18.15 - hour)) / 3.15));
+  // Angle from due south towards the west.
+  const az = THREE.MathUtils.degToRad(55 + ((Math.min(19, hour) - 15) / 3) * 13);
+  const c = Math.cos(elev);
+  return out.set(-Math.sin(az) * c, Math.sin(elev), Math.cos(az) * c).normalize();
+}
+
+/** Where the (risen) moon sits: high in the north-east. */
+export const MOON_DIR = new THREE.Vector3(0.35, 0.75, -0.55).normalize();
+
 const vert = /* glsl */ `
 varying vec3 vDir;
 void main() {
@@ -25,8 +39,12 @@ uniform vec3 uSun;
 uniform float uTime;
 uniform float uGlow;
 uniform float uCover;
+uniform vec3 uMoon;
+uniform vec3 uSunCol;
+uniform float uNight;
 varying vec3 vDir;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float hash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
 float noise(vec2 p) {
   vec2 i = floor(p); vec2 f = fract(p);
   vec2 u = f * f * (3.0 - 2.0 * f);
@@ -43,8 +61,23 @@ void main() {
   vec3 col = mix(uHorizon, uTop, smoothstep(0.0, 0.55, h));
   col = mix(col, uHorizon * 0.55, smoothstep(0.0, -0.25, h));
   // warm glow towards the sun / city
-  float s = max(0.0, dot(d, normalize(uSun)));
+  vec3 sd = normalize(uSun);
+  float s = max(0.0, dot(d, sd));
   col += uHorizon * pow(s, 8.0) * 0.6 * uGlow;
+  // Stars, the moon and the sun disc sit behind the clouds.
+  float clear = 1.0 - 0.9 * uCover;
+  if (h > 0.0) {
+    vec3 sp = d * 220.0;
+    vec3 cell = floor(sp);
+    float r = hash3(cell);
+    float star = step(0.9955, r) * smoothstep(0.42, 0.0, length(fract(sp) - 0.5));
+    star *= 0.55 + 0.45 * sin(uTime * (1.5 + r * 40.0) + r * 90.0);
+    col += vec3(0.85, 0.9, 1.0) * star * 1.6 * uNight * clear * smoothstep(0.02, 0.25, h);
+  }
+  float m = dot(d, normalize(uMoon));
+  col += vec3(0.9, 0.93, 1.0) * (smoothstep(0.99935, 0.9996, m) * 1.15 + pow(max(m, 0.0), 600.0) * 0.06) * uNight * clear;
+  float disc = smoothstep(0.99955, 0.99975, s) * smoothstep(-0.02, 0.01, sd.y);
+  col += uSunCol * (disc * 9.0 + pow(s, 900.0) * 1.2) * (1.0 - uNight) * clear;
   // clouds on a plane above
   if (h > 0.0) {
     vec2 uv = d.xz / (h + 0.12) * 0.55 + vec2(uTime * 0.004, uTime * 0.0015);
@@ -52,6 +85,8 @@ void main() {
     float c = smoothstep(0.48 - 0.3 * uCover, 0.78 - 0.25 * uCover, n) * smoothstep(0.0, 0.18, h);
     float lit = smoothstep(0.5, 0.9, fbm(uv * 1.6 + vec2(0.06, 0.03)));
     vec3 cc = mix(uCloud, uShade, lit);
+    // Clouds near the sun catch its light at the rim.
+    cc += uSunCol * pow(s, 24.0) * 0.5 * (1.0 - uNight) * (1.0 - lit);
     col = mix(col, cc, c * 0.9);
   }
   gl_FragColor = vec4(col, 1.0);
@@ -62,9 +97,17 @@ void main() {
 export class Sky {
   readonly mesh: THREE.Mesh;
   readonly horizon = new THREE.Color();
+  /** Unit vector towards the sun (or the moon once it is dark): where the shadows come from. */
+  readonly light = new THREE.Vector3();
   private u: Record<string, THREE.IUniform>;
   private a = new THREE.Color();
   private b = new THREE.Color();
+  private sunV = new THREE.Vector3();
+  // Image-based lighting: the same sky, rendered into a prefiltered environment map.
+  private envScene = new THREE.Scene();
+  private pmrem: THREE.PMREMGenerator | null = null;
+  private envTarget: THREE.WebGLRenderTarget | null = null;
+  private envAge = Infinity;
 
   constructor() {
     this.u = {
@@ -73,14 +116,21 @@ export class Sky {
       uCloud: { value: new THREE.Color() },
       uShade: { value: new THREE.Color() },
       uSun: { value: new THREE.Vector3(-0.5, 0.15, -0.8) },
+      uMoon: { value: MOON_DIR.clone() },
+      uSunCol: { value: new THREE.Color() },
+      uNight: { value: 0 },
       uTime: { value: 0 },
       uGlow: { value: 0 },
       uCover: { value: 0 },
     };
     const mat = new THREE.ShaderMaterial({ uniforms: this.u, vertexShader: vert, fragmentShader: frag, side: THREE.BackSide, depthWrite: false, fog: false });
-    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(200, 32, 16), mat);
+    const geo = new THREE.SphereGeometry(200, 32, 16);
+    this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.renderOrder = -10;
     this.mesh.frustumCulled = false;
+    const envSky = new THREE.Mesh(geo, mat);
+    envSky.frustumCulled = false;
+    this.envScene.add(envSky);
   }
 
   private blend(key: keyof typeof DAY, dusk: number, night: number, rain: number, out: THREE.Color): THREE.Color {
@@ -92,8 +142,8 @@ export class Sky {
     return out.lerp(this.b.set(NIGHT[key]), night * (1 - rain * 0.3));
   }
 
-  /** dusk: 0..1 golden-hour weight; night: 0..1 darkness; rain: 0..1 overcast. */
-  update(camera: THREE.Camera, time: number, dusk: number, night: number, rain = 0): void {
+  /** hour: in-game clock; dusk: 0..1 golden-hour weight; night: 0..1 darkness; rain: 0..1 overcast. */
+  update(camera: THREE.Camera, time: number, dusk: number, night: number, rain = 0, hour = 15): void {
     this.mesh.position.copy(camera.position);
     this.blend('top', dusk, night, rain, this.u.uTop!.value as THREE.Color);
     this.blend('horizon', dusk, night, rain, this.u.uHorizon!.value as THREE.Color);
@@ -103,10 +153,34 @@ export class Sky {
     this.u.uTime!.value = time;
     this.u.uGlow!.value = Math.max(dusk, night * 0.5) * (1 - rain * 0.6);
     this.horizon.copy(this.u.uHorizon!.value as THREE.Color);
+    const sun = sunDirection(hour, this.sunV);
+    (this.u.uSun!.value as THREE.Vector3).copy(sun);
+    // White-gold in the afternoon, deep orange as it touches the roofs.
+    const low = 1 - THREE.MathUtils.smoothstep(sun.y, 0.02, 0.45);
+    (this.u.uSunCol!.value as THREE.Color).set('#FFF1D6').lerp(this.a.set('#FF8A3A'), low);
+    this.u.uNight!.value = THREE.MathUtils.smoothstep(night, 0.35, 0.8);
+    // Shadows follow the sun, then swing over to the moon as it gets dark.
+    const k = THREE.MathUtils.smoothstep(night, 0.35, 0.75);
+    this.light.copy(sun).lerp(MOON_DIR, k).normalize();
+  }
+
+  /** Re-render the sky into a prefiltered environment map every few seconds (the colours
+   * follow the clock slowly). Returns the current map. */
+  environment(gl: THREE.WebGLRenderer, dt: number, force = false): THREE.Texture | null {
+    this.envAge += dt;
+    if (!force && this.envTarget && this.envAge < 4) return this.envTarget.texture;
+    this.envAge = 0;
+    this.pmrem ??= new THREE.PMREMGenerator(gl);
+    const old = this.envTarget;
+    this.envTarget = this.pmrem.fromScene(this.envScene, 0.02, 1, 1000, { size: 128 });
+    old?.dispose();
+    return this.envTarget.texture;
   }
 
   dispose(): void {
     this.mesh.geometry.dispose();
     (this.mesh.material as THREE.Material).dispose();
+    this.envTarget?.dispose();
+    this.pmrem?.dispose();
   }
 }

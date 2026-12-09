@@ -69,7 +69,7 @@ function floorTexture(id: string, color: string): THREE.CanvasTexture {
 }
 
 const topTexs = new Map<string, THREE.Texture>();
-function tableTopMaterial(skin: string, color: string): THREE.MeshLambertMaterial {
+function tableTopMaterial(skin: string, color: string): THREE.MeshStandardMaterial {
   let t = topTexs.get(skin);
   if (!t) {
     t = canvasTex(64, 64, (g) => {
@@ -103,7 +103,7 @@ function tableTopMaterial(skin: string, color: string): THREE.MeshLambertMateria
     t.wrapT = THREE.RepeatWrapping;
     topTexs.set(skin, t);
   }
-  return new THREE.MeshLambertMaterial({ map: t });
+  return new THREE.MeshStandardMaterial({ map: t, roughness: skin === 'top_capiz' ? 0.3 : 0.6 });
 }
 
 export function eaterySignature(sim: Sim, showGreen: boolean): string {
@@ -159,7 +159,7 @@ export function buildEatery(sim: Sim, kit: Kit, showGreen: boolean): EateryLayer
   band(x0, y1, x1, y1);
   band(x1, y0, x1, y1);
   // Translucent roof tint so the plot still reads as being under your tent.
-  const roofMat = new THREE.MeshLambertMaterial({ color: col, transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide });
+  const roofMat = new THREE.MeshStandardMaterial({ roughness: 0.9, color: col, transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide });
   owned.push(roofMat);
   const roof = plane(x1 - x0, y1 - y0, roofMat, (x0 + x1) / 2, (y0 + y1) / 2, H + 0.1);
   roof.receiveShadow = false;
@@ -207,7 +207,7 @@ export function buildEatery(sim: Sim, kit: Kit, showGreen: boolean): EateryLayer
   for (const f of sim.furniture) {
     const def = FURNITURE_BY_ID[f.defId];
     if (def?.kind !== 'floor') continue;
-    plane(0.98, 0.98, new THREE.MeshLambertMaterial({ map: floorTexture(def.id, def.color) }), f.tile.x + 0.5, f.tile.y + 0.5, 0.008);
+    plane(0.98, 0.98, new THREE.MeshStandardMaterial({ map: floorTexture(def.id, def.color), roughness: 0.55 }), f.tile.x + 0.5, f.tile.y + 0.5, 0.008);
   }
 
   // ---- Locked areas: caution hatching.
@@ -291,7 +291,7 @@ export function buildEatery(sim: Sim, kit: Kit, showGreen: boolean): EateryLayer
   owned.push(menuTex);
   const boardGeo = new THREE.PlaneGeometry(0.8, 1.0);
   owned.push(boardGeo);
-  const board = new THREE.Mesh(boardGeo, new THREE.MeshLambertMaterial({ map: menuTex, side: THREE.DoubleSide }));
+  const board = new THREE.Mesh(boardGeo, new THREE.MeshStandardMaterial({ map: menuTex, side: THREE.DoubleSide, roughness: 0.85 }));
   board.position.set(e.railX + 0.5, 2.0, 15.2);
   board.rotation.x = -0.3;
   board.castShadow = true;

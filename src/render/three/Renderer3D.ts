@@ -7,6 +7,8 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/examples/jsm/postprocessing/BokehPass.js';
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RARITY } from '../../data/customers';
 import { DISH_BY_ID } from '../../data/dishes';
 import { APRON_COLORS, FURNITURE_BY_ID, footprint } from '../../data/furniture';
@@ -34,6 +36,8 @@ import { Sky } from './sky';
 import { EMOJI, FONT, glowTexture, labelMaterial, neonLevel, outlineTexture, signUniforms } from './tex';
 
 const MAX_POINT_LIGHTS = 8;
+/** Tone-mapping exposure (Khronos PBR Neutral). */
+const EXPOSURE = 1.1;
 const DIR_YAW = [0, -Math.PI / 2, Math.PI, Math.PI / 2];
 /** Name tags show within this distance (m) of the camera. */
 const TAG_RANGE = 14;
@@ -144,6 +148,8 @@ export class Renderer3D implements WorldRenderer {
   private sun = new THREE.DirectionalLight('#FFFFFF', 2);
   private points: THREE.PointLight[] = [];
   private skyDome = new Sky();
+  private roomEnv: THREE.Texture | null = null;
+  private envIndoor = true;
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
   private embers: THREE.Points;
@@ -178,6 +184,7 @@ export class Renderer3D implements WorldRenderer {
   private wet = 0;
   private splashAcc = 0;
   private bokeh: BokehPass;
+  private gtao: GTAOPass;
   private photoCam = new PhotoCamera();
   private photoOn = false;
   private photoFov = 50;
@@ -223,14 +230,25 @@ export class Renderer3D implements WorldRenderer {
     this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.gl.shadowMap.enabled = true;
     this.gl.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.gl.toneMapping = THREE.ACESFilmicToneMapping;
-    this.gl.toneMappingExposure = 1.05;
+    // Khronos PBR Neutral keeps base colours true: saturated parasols, jeepneys and signs
+    // don't skew orange the way they did under ACES, and cream signs stay cream (AgX greyed them).
+    this.gl.toneMapping = THREE.NeutralToneMapping;
+    this.gl.toneMappingExposure = EXPOSURE;
     const c = overlay.getContext('2d');
     if (!c) throw new Error('2D overlay unavailable');
     this.octx = c;
 
-    this.composer = new EffectComposer(this.gl);
+    // `antialias` only covers the default framebuffer: the post chain renders into its own
+    // targets, so they get 4x MSAA themselves (half float keeps the bright bulbs above 1.0).
+    this.composer = new EffectComposer(this.gl, new THREE.WebGLRenderTarget(800, 600, { type: THREE.HalfFloatType, samples: 4 }));
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    // Ambient occlusion: contact darkening under stalls, between slats, at wall bases and
+    // around people, so things sit on the street instead of floating over it.
+    this.gtao = new GTAOPass(this.scene, this.camera, 800, 600);
+    this.gtao.updateGtaoMaterial({ radius: 0.7, distanceExponent: 1.6, thickness: 1.5, scale: 1.15, samples: 12 });
+    this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
+    this.gtao.blendIntensity = 0.9;
+    this.composer.addPass(this.gtao);
     // Depth of field, photo mode only.
     this.bokeh = new BokehPass(this.scene, this.camera, { focus: 10, aperture: 0.002, maxblur: 0.01 });
     this.bokeh.enabled = false;
@@ -445,6 +463,7 @@ export class Renderer3D implements WorldRenderer {
     this.rainFx.dispose();
     this.fireworks.dispose();
     this.skyDome.dispose();
+    this.roomEnv?.dispose();
     this.embers.geometry.dispose();
     this.composer.dispose();
     this.gl.dispose();
@@ -548,7 +567,7 @@ export class Renderer3D implements WorldRenderer {
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
     }
-    this.gl.toneMappingExposure = this.photoOn ? this.photoExposure : 1.05;
+    this.gl.toneMappingExposure = (this.photoOn ? this.photoExposure : 1.05) * (EXPOSURE / 1.05);
 
     // Day and night.
     const indoor = d.id === 'home' || d.id === 'shop';
@@ -563,7 +582,8 @@ export class Renderer3D implements WorldRenderer {
     windUniforms.uWind.value = 0.6 + 1.4 * rain;
     this.windX = 0.35 + 1.6 * rain;
     this.windZ = 0.12 + 0.5 * rain;
-    this.skyDome.update(this.camera, this.time, indoor ? 0 : dusk, indoor ? 0.6 : n, rain);
+    this.skyDome.update(this.camera, this.time, indoor ? 0 : dusk, indoor ? 0.6 : n, rain, sim.clock.hour);
+    this.updateEnvironment(indoor, frameDt);
     this.skyDome.mesh.visible = !indoor;
     const fog = this.scene.fog as THREE.FogExp2;
     if (indoor) {
@@ -577,10 +597,13 @@ export class Renderer3D implements WorldRenderer {
     }
     this.hemi.color.set('#FFFFFF').lerp(new THREE.Color('#FFC9A0'), dusk * 0.5).lerp(new THREE.Color('#5A6CB0'), n);
     this.hemi.groundColor.set('#8A7458').lerp(new THREE.Color('#1A1A2A'), n);
-    this.hemi.intensity = indoor ? 1.5 : (1.5 - 0.9 * n) * (1 - 0.25 * rain);
+    // The sky's environment map now does most of the ambient light; the hemisphere only fills.
+    this.hemi.intensity = indoor ? 1.1 : (0.7 - 0.35 * n) * (1 - 0.25 * rain);
     this.sun.color.set('#FFF4E0').lerp(new THREE.Color('#FFB070'), dusk).lerp(new THREE.Color('#8FA8FF'), n);
     this.sun.intensity = indoor ? 1.3 : (2.4 - 1.95 * n) * (1 - 0.65 * rain);
-    this.sun.position.set(px - 16, 26 - 12 * dusk, py - 20);
+    // The shadows come from the sun's real place in the sky (the moon after dark).
+    const ld = this.skyDome.light;
+    this.sun.position.set(px + ld.x * 40, Math.max(2, ld.y * 40), py + ld.z * 40);
     this.sun.target.position.set(px, 0, py);
     const lit = sim.settings.lighting ? lightsOn : 0;
     // "Lighting" off in Settings also drops shadows and bloom, for slow machines.
@@ -599,6 +622,8 @@ export class Renderer3D implements WorldRenderer {
     const wet = indoor ? 0 : this.wet;
     built.ground.color.setScalar(1 - 0.32 * wet);
     built.ground.opacity = 1 - 0.3 * wet;
+    // Water on the street turns it glossy: it mirrors the sky and catches the light pools.
+    built.ground.roughness = 0.92 - 0.72 * wet;
     built.mirror.visible = wet > 0.02;
     const glassK = 1 + 0.35 * lit * n;
     built.farFacade.emissiveIntensity = Math.min(1, lit * (0.35 + 0.65 * n)) * 0.9;
@@ -833,6 +858,28 @@ export class Renderer3D implements WorldRenderer {
   }
 
   // ------------------------------------------------------------ lighting
+
+  /** Image-based lighting: outdoors the live sky (re-rendered every few seconds), indoors
+   * a neutral room, so shiny things reflect something and shade softly. */
+  private updateEnvironment(indoor: boolean, dt: number): void {
+    if (indoor) {
+      if (!this.roomEnv) {
+        const pmrem = new THREE.PMREMGenerator(this.gl);
+        const room = new RoomEnvironment();
+        this.roomEnv = pmrem.fromScene(room, 0.04).texture;
+        room.dispose();
+        pmrem.dispose();
+      }
+      this.scene.environment = this.roomEnv;
+      this.scene.environmentIntensity = 0.35;
+      this.envIndoor = true;
+      return;
+    }
+    this.scene.environment = this.skyDome.environment(this.gl, dt, this.envIndoor);
+    this.scene.environmentIntensity = 1;
+    this.envIndoor = false;
+  }
+
 
   private updatePointLights(d: District, built: Built, lit: number, n: number, fx: number, fz: number): void {
     const sim = this.sim;

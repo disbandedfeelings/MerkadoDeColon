@@ -72,6 +72,7 @@ import { actLimbs, blinking, vendorAct } from '../render/three/chars';
 import { cookTint, dishModelKey } from '../render/three/food3d';
 import { followK, introEase } from '../render/three/camera3p';
 import { clampPhoto, focusDistance, photoFileName } from '../render/three/photo';
+import { MOON_DIR, sunDirection } from '../render/three/sky';
 import { neonLevel } from '../render/three/tex';
 import { swayOffset } from '../render/three/wind';
 import * as THREE from 'three';
@@ -216,5 +217,33 @@ describe('character batch', () => {
       const legs = (batch.group.children as InstanceType<typeof THREE.InstancedMesh>[]).find((m) => m.count === n * partsPerChar('leg'));
       expect(legs).toBeDefined();
     }
+  });
+});
+
+describe('physically based kit and sky', () => {
+  const kit = kitModels();
+
+  it('every kit model carries box UVs and a surface (roughness / metalness) set', () => {
+    for (const [name, attrs] of kit) {
+      if (!attrs.has('POSITION')) continue;
+      expect(attrs.has('TEXCOORD_0'), name).toBe(true);
+      expect(attrs.has('TEXCOORD_1'), name).toBe(true);
+    }
+  });
+
+  it('the sun is high in the south-west at opening and sets in the west around 18:10', () => {
+    const at15 = sunDirection(15);
+    expect(at15.y).toBeGreaterThan(0.6);
+    expect(at15.x).toBeLessThan(0); // west
+    expect(at15.z).toBeGreaterThan(0); // a little south (December)
+    expect(sunDirection(17.5).y).toBeGreaterThan(0);
+    expect(sunDirection(17.5).y).toBeLessThan(at15.y);
+    expect(sunDirection(18.4).y).toBeLessThan(0);
+    for (const h of [15, 16.5, 18, 21]) expect(sunDirection(h).length()).toBeCloseTo(1, 6);
+  });
+
+  it('the moon sits above the horizon for the night shadows', () => {
+    expect(MOON_DIR.y).toBeGreaterThan(0.5);
+    expect(MOON_DIR.length()).toBeCloseTo(1, 6);
   });
 });

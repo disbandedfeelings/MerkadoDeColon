@@ -9,6 +9,7 @@ import { hash2, paintDecal, paintTile } from '../groundPaint';
 import { GRILL_CATEGORIES } from '../soundscape';
 import type { Kit } from './kit';
 import { hashInt, shopName, stallName } from './names3d';
+import { PBR_ATTR } from './pbr';
 import { SWAY_ATTR, makeSway } from './wind';
 import { EMOJI, FONT, SignAtlas, canvasTex, glowTexture, textPlane } from './tex';
 
@@ -37,7 +38,7 @@ export interface VendorSpot {
 export interface Built {
   key: string;
   group: THREE.Group;
-  ground: THREE.MeshLambertMaterial;
+  ground: THREE.MeshStandardMaterial;
   /** Lit window panes and shopfronts (colour follows the clock). */
   glassLit: THREE.MeshBasicMaterial;
   /** Stall boards and shop signs (one atlas). */
@@ -62,7 +63,7 @@ export interface Built {
   /** Distance LOD for the buildings: call update with the camera position. */
   lod: BuildingLod;
   /** Far facade material (its lit windows follow the clock). */
-  farFacade: THREE.MeshLambertMaterial;
+  farFacade: THREE.MeshStandardMaterial;
   /** Signs, bulbs and halos mirrored under the street (y flipped): shown through the
    * half-transparent ground when it is wet. Hidden when dry. */
   mirror: THREE.Group;
@@ -236,9 +237,9 @@ function farFacadeTextures(seed: number): { map: THREE.Texture; glow: THREE.Text
 }
 
 /** The far facade material: UVs repeat with each instance's size (1 tile = 4 m x 4 floors). */
-function farFacadeMaterial(seed: number): THREE.MeshLambertMaterial {
+function farFacadeMaterial(seed: number): THREE.MeshStandardMaterial {
   const { map, glow } = farFacadeTextures(seed);
-  const mat = new THREE.MeshLambertMaterial({ map, emissiveMap: glow, emissive: new THREE.Color('#FFFFFF'), emissiveIntensity: 0 });
+  const mat = new THREE.MeshStandardMaterial({ map, emissiveMap: glow, emissive: new THREE.Color('#FFFFFF'), emissiveIntensity: 0, roughness: 0.9 });
   mat.onBeforeCompile = (sh) => {
     sh.vertexShader = sh.vertexShader.replace(
       '#include <uv_vertex>',
@@ -320,7 +321,7 @@ function lightHeightFor(d: District, l: Light): number {
   return 2.3;
 }
 
-const buntingMat = makeSway(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+const buntingMat = makeSway(new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.9 }));
 
 /** Triangle flags hanging along a sagging line from (x0, y0) to (x1, y1). */
 function bunting(x0: number, z0: number, x1: number, z1: number, h: number, sag: number, step: number, cols: string[], drop = step * 0.8): THREE.Mesh {
@@ -380,7 +381,7 @@ function mergeStatic(group: THREE.Group, kit: Kit): THREE.BufferGeometry[] {
     if (m.isMesh && !(m as THREE.InstancedMesh).isInstancedMesh && kit.isKitMaterial(m.material as THREE.Material)) {
       const g = m.geometry.clone();
       const sway = !!g.getAttribute(SWAY_ATTR);
-      for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && name !== 'color' && name !== SWAY_ATTR) g.deleteAttribute(name);
+      for (const name of Object.keys(g.attributes)) if (name !== 'position' && name !== 'normal' && name !== 'color' && name !== 'uv' && name !== PBR_ATTR && name !== SWAY_ATTR) g.deleteAttribute(name);
       g.applyMatrix4(m.matrixWorld);
       if (m.matrixWorld.determinant() < 0) flipWinding(g);
       const band = Math.floor(new THREE.Box3().setFromBufferAttribute(g.getAttribute('position') as THREE.BufferAttribute).getCenter(new THREE.Vector3()).z / MERGE_BAND);
@@ -407,6 +408,12 @@ function mergeStatic(group: THREE.Group, kit: Kit): THREE.BufferGeometry[] {
       for (const g of b.geos)
         if (!g.getAttribute(SWAY_ATTR)) g.setAttribute(SWAY_ATTR, new THREE.Float32BufferAttribute(new Float32Array(g.getAttribute('position').count), 1));
       b.mat = b.mat === kit.glow ? kit.glowSway : kit.solidSway;
+    }
+    // Merging needs the same attributes everywhere: pieces without a surface read matte.
+    for (const g of b.geos) {
+      const n = g.getAttribute('position').count;
+      if (!g.getAttribute('uv')) g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(n * 2), 2));
+      if (!g.getAttribute(PBR_ATTR)) g.setAttribute(PBR_ATTR, new THREE.Float32BufferAttribute(new Float32Array(n * 2), 2));
     }
     const merged = mergeGeometries(b.geos, false);
     for (const g of b.geos) g.dispose();
@@ -700,7 +707,7 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
   });
   // Transparent (opacity 1 when dry) so mirrored signs and bulbs under the street can
   // show through it when it rains: cheap wet-street reflections.
-  const ground = new THREE.MeshLambertMaterial({ map: groundTex, emissiveMap: glowMap, emissive: new THREE.Color('#FFFFFF'), emissiveIntensity: 0, transparent: true });
+  const ground = new THREE.MeshStandardMaterial({ map: groundTex, emissiveMap: glowMap, emissive: new THREE.Color('#FFFFFF'), emissiveIntensity: 0, transparent: true, roughness: 0.92 });
   const plane = new THREE.Mesh(new THREE.PlaneGeometry(d.w, d.h), ground);
   plane.rotation.x = -Math.PI / 2;
   plane.position.set(d.w / 2, 0, d.h / 2);
@@ -709,7 +716,7 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
   group.add(plane);
   // Surroundings past the map edge, so the view never shows a void.
   // Drawn first and without depth, so it never hides the reflections below the street.
-  const outer = new THREE.Mesh(new THREE.PlaneGeometry(d.w + 300, d.h + 300), new THREE.MeshLambertMaterial({ color: d.id === 'home' || d.id === 'shop' ? '#1A1C28' : '#2A2C34', depthWrite: false }));
+  const outer = new THREE.Mesh(new THREE.PlaneGeometry(d.w + 300, d.h + 300), new THREE.MeshStandardMaterial({ color: d.id === 'home' || d.id === 'shop' ? '#1A1C28' : '#2A2C34', roughness: 1, depthWrite: false }));
   outer.rotation.x = -Math.PI / 2;
   outer.position.set(d.w / 2, -0.02, d.h / 2);
   outer.receiveShadow = true;
@@ -718,7 +725,8 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
 
   // ---- Buildings: instanced Blender facade modules.
   const glassLit = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
-  const glassDark = new THREE.MeshLambertMaterial({ vertexColors: true });
+  // Unlit panes mirror the sky and the street (environment map).
+  const glassDark = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.06, metalness: 0.2 });
   disposables.push(glassLit, glassDark);
   const neons: Built['neons'] = [];
   const farMat = farFacadeMaterial(d.seed);
