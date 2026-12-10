@@ -167,7 +167,7 @@ export class Renderer3D implements WorldRenderer {
   private chars: CharacterBatch;
   private foods: FoodBatch;
   private smoke = new PuffLayer(420, false);
-  private steam = new PuffLayer(260, true);
+  private steam = new PuffLayer(260, true, 6, true);
   private playerDraw = { x: 0, y: 0, yaw: 0, bob: 0 };
   private tm = new THREE.Matrix4();
   private tm2 = new THREE.Matrix4();
