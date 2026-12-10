@@ -40,6 +40,10 @@ Tags on each item: **[Code]** TypeScript/three.js change · **[Blender]** change
 ## Top 12: do these first (the biggest jump in realism for the work)
 
 > **Status (2026-12-09):** first wave done: #1 (MSAA under post), #13 (sky-based IBL, generated from the game's own sky, no download), #14 + #15 (clock-driven sun shared by the light and the sky, with a sun disc), #26 in part (stars and a moon), #35 + #36 (UVs and per-face roughness/metalness exported from Blender, physical materials), #3 (GTAO), #5 (Khronos PBR Neutral; AgX was tried and greyed the cream signs), #44 in part (reflective dark window panes) and wet-street gloss. #2 was already true: the composer targets were half float.
+>
+> **Second wave (2026-12-09):** #47 (per-tile street surfaces: asphalt, pavers, concrete, wood planks and glazed tile, generated in code at 128 texels per metre with roughness and normal detail), #48 (puddles that spread as the street soaks, mirror the street and ripple in the rain), #58 (interior-mapped lit windows: each shows a room with walls, floor, ceiling lamp, furniture and curtains), #90 in part (wispy noise-shaped smoke and steam; AO no longer prints outlines through smoke) and #16 in part (shadow box centred ahead of the camera, 4096 on High, texel-snapped so edges don't crawl; true cascades still to do).
+>
+> **Third wave (2026-12-10):** #46 (kit quantized with KHR_mesh_quantization, 5.5 MB -> 3.2 MB, no decoder or new dependency; meshopt/Draco would go further but need a decoder), #16 (true cascaded shadows: three cascades to 110 m via three's CSM, chained after each material's own shader patches), #25 (physically based sky: Rayleigh + Mie single scattering in a lookup table refreshed as the sun moves, driving the dome, the haze colour and the sun disc colour; the palette still owns night and rain). The environment map now refreshes only when the sky's light changes. Still open from the top 12: #77 rigged characters.
 
 1. **#1** Restore MSAA under post-processing (S, free-ish)
 2. **#13** Image-based lighting with an HDRI (S)
