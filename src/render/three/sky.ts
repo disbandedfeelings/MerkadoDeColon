@@ -388,6 +388,12 @@ export class Sky {
     this.refreshLut(gl);
     this.envAge += dt;
     if (!force && this.envTarget && this.envAge < 4) return this.envTarget.texture;
+    // Re-filtering costs a few ms, so skip it while the sky's light hasn't visibly changed
+    // (clouds drifting don't count: the map is blurred). Refresh at least every 30 s.
+    const sig = [this.u.uNight!.value, this.u.uPhys!.value, this.u.uCover!.value, this.u.uGlow!.value, (this.u.uSun!.value as THREE.Vector3).y] as number[];
+    const moved = sig.some((v, i) => Math.abs(v - (this.envSig[i] ?? Infinity)) > 0.015);
+    if (!force && this.envTarget && !moved && this.envAge < 30) return this.envTarget.texture;
+    this.envSig = sig;
     this.envAge = 0;
     this.pmrem ??= new THREE.PMREMGenerator(gl);
     const old = this.envTarget;
