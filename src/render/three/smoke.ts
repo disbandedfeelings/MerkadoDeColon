@@ -136,7 +136,16 @@ export class PuffLayer {
       fragmentShader: frag,
       transparent: true,
       depthWrite: false,
-      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+      // Colour blends as usual (additive or over). Alpha keeps how much light still gets
+      // through (dst *= 1 - a), so the ambient-occlusion pass can fade its darkening behind
+      // smoke instead of printing outlines of what's behind onto it (see Renderer3D).
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.SrcAlphaFactor,
+      blendDst: additive ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
+      blendEquationAlpha: THREE.AddEquation,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
     });
     this.points = new THREE.Points(g, mat);
     this.points.frustumCulled = false;
