@@ -221,3 +221,98 @@ export function tileLayerMap(ground: ArrayLike<number>, w: number, h: number): T
   tex.needsUpdate = true;
   return tex;
 }
+
+// ---------------------------------------------------------------- ground shader
+
+/** Per-frame inputs of the street shader. */
+export interface GroundFx {
+  /** 0 dry .. 1 soaked: darkens, turns glossy and fills puddles. */
+  uWet: THREE.IUniform<number>;
+  /** 0..1 rain falling now: ripples in the puddles. */
+  uRain: THREE.IUniform<number>;
+  uTime: THREE.IUniform<number>;
+}
+
+const GROUND_GLSL = /* glsl */ `
+uniform sampler2DArray uDetail;
+uniform sampler2D uTileIdx;
+uniform vec2 uMapSize;
+uniform float uWet;
+uniform float uRain;
+uniform float uTime;
+varying vec2 vGXZ;
+float gHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float gNoise(vec2 p) {
+  vec2 i = floor(p); vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(gHash(i), gHash(i + vec2(1.0, 0.0)), u.x), mix(gHash(i + vec2(0.0, 1.0)), gHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+// Expanding rings where drops land in the puddles: slope (x, z) of the water surface.
+vec2 gRipples(vec2 p, float t) {
+  vec2 s = vec2(0.0);
+  for (int k = 0; k < 2; k++) {
+    vec2 q = p * 2.2 + float(k) * 7.31;
+    vec2 cell = floor(q);
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+      vec2 c = cell + vec2(float(i), float(j));
+      float h = gHash(c);
+      float age = fract(t * (0.7 + 0.5 * h) + h * 13.0);
+      vec2 ctr = c + vec2(gHash(c + 3.1), gHash(c + 5.7));
+      vec2 dv = q - ctr;
+      float d = length(dv);
+      float ring = d - age * 0.55;
+      float w = sin(ring * 55.0) * exp(-abs(ring) * 18.0) * (1.0 - age) * step(d, 0.6);
+      s += dv / max(d, 1e-3) * w;
+    }
+  }
+  return s * 0.35;
+}
+`;
+
+/** Patch the ground MeshStandardMaterial: surface detail per tile, wet gloss, puddles that
+ * mirror the street (the ground goes see-through there, over the mirrored lights) and rain
+ * ripples. Returns the per-frame uniforms. */
+export function patchGround(mat: THREE.MeshStandardMaterial, tileMap: THREE.Texture, w: number, h: number): GroundFx {
+  const fx: GroundFx = { uWet: { value: 0 }, uRain: { value: 0 }, uTime: { value: 0 } };
+  const extra = { uDetail: { value: detailTexture() }, uTileIdx: { value: tileMap }, uMapSize: { value: new THREE.Vector2(w, h) } };
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, fx, extra);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vGXZ;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGXZ = (modelMatrix * vec4(transformed, 1.0)).xz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\n${GROUND_GLSL}`)
+      .replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+        ivec2 gTile = ivec2(clamp(floor(vGXZ), vec2(0.0), uMapSize - 1.0));
+        float gLayer = floor(texelFetch(uTileIdx, gTile, 0).r * 255.0 + 0.5);
+        vec4 gD = texture(uDetail, vec3(vGXZ / ${DETAIL_METRES.toFixed(1)}, gLayer));
+        float gOut = step(gLayer, ${WET_LAYERS.toFixed(1)} + 0.5);
+        // Puddles: low-frequency patches that spread as the street soaks, kept off
+        // the raised paver tops a little.
+        float gN = gNoise(vGXZ * 0.45) * 0.65 + gNoise(vGXZ * 1.7 + 4.3) * 0.35;
+        float gP = smoothstep(0.7 - 0.16 * uWet, 0.75 - 0.16 * uWet, gN - (gD.r - 0.5) * 0.08) * gOut * smoothstep(0.15, 0.6, uWet);
+        diffuseColor.rgb *= gD.r * 2.0;
+        diffuseColor.rgb *= 1.0 - 0.3 * gP;
+        diffuseColor.a *= 1.0 - 0.62 * gP;`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        roughnessFactor = mix(gD.g, 0.16 + 0.2 * gD.g, uWet * gOut);
+        roughnessFactor = mix(roughnessFactor, 0.03, gP);`,
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        {
+          vec2 gS = (gD.ba * 2.0 - 1.0) * (1.0 - gP);
+          if (gP * uRain > 0.001) gS += gRipples(vGXZ, uTime) * gP * uRain;
+          normal = normalize((viewMatrix * vec4(normalize(vec3(gS.x, 1.0, gS.y)), 0.0)).xyz);
+        }`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'street-ground';
+  return fx;
+}
