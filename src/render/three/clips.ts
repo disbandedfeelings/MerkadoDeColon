@@ -311,6 +311,76 @@ export function poseAt(spec: PoseSpec, out: Pose = new Float32Array(CHANNELS)): 
   return out;
 }
 
+// ---------------------------------------------------------------- one-shots
+
+/** Layered on top of the pose when a character sets off or comes to a stop. Keys are
+ * offsets added to the pose, evenly spaced from start to end (both 0). */
+export type ShotName = 'start' | 'stop';
+const SHOTS: Record<ShotName, ClipDef> = {
+  // Setting off: lean into the first step, a small dip, the arms catching up.
+  start: {
+    period: 0.5,
+    keys: {
+      lean: [0, 0.11, 0.07, 0.02, 0],
+      nod: [0, -0.04, -0.02, 0, 0],
+      bob: [0, -0.014, -0.004, 0, 0],
+      armL: [0, 0.08, 0.03, 0, 0],
+      armR: [0, 0.08, 0.03, 0, 0],
+    },
+  },
+  // Coming to a stop: the body carries on a little and settles back, the knees soak it
+  // up, the arms swing through and the head bobs.
+  stop: {
+    period: 0.65,
+    keys: {
+      lean: [0, 0.07, -0.04, 0.015, 0],
+      nod: [0, 0.07, -0.03, 0.01, 0],
+      bob: [0, -0.022, 0.004, -0.004, 0],
+      kneeL: [0, 0.14, 0.03, 0.02, 0],
+      kneeR: [0, 0.14, 0.03, 0.02, 0],
+      legL: [0, -0.06, 0.0, 0.0, 0],
+      legR: [0, -0.06, 0.0, 0.0, 0],
+      armL: [0, -0.16, 0.07, -0.02, 0],
+      armR: [0, -0.16, 0.07, -0.02, 0],
+      elbowL: [0, -0.12, 0.04, 0, 0],
+      elbowR: [0, -0.12, 0.04, 0, 0],
+    },
+  },
+};
+
+function bakeOnce(def: ClipDef): Baked {
+  const data = new Float32Array(FRAMES * CHANNELS).fill(Number.NaN);
+  for (const [name, keys] of Object.entries(def.keys) as [Channel, number[]][]) {
+    const ch = CH[name];
+    const n = keys.length - 1;
+    for (let f = 0; f < FRAMES; f++) {
+      const u = (f / (FRAMES - 1)) * n;
+      const i = Math.min(n - 1, Math.floor(u));
+      const k = (j: number) => keys[Math.max(0, Math.min(n, i + j))] as number;
+      data[f * CHANNELS + ch] = catmull(k(-1), k(0), k(1), k(2), u - i);
+    }
+  }
+  return { period: def.period, data };
+}
+
+export const BAKED_SHOTS: Record<ShotName, Baked> = { start: bakeOnce(SHOTS.start), stop: bakeOnce(SHOTS.stop) };
+
+/** Add one-shot `name`, `age` seconds in, onto pose out (nothing once it's over). */
+export function addShot(name: ShotName, age: number, out: Pose, w = 1): Pose {
+  const { period, data } = BAKED_SHOTS[name];
+  if (age < 0 || age >= period) return out;
+  const x = (age / period) * (FRAMES - 1);
+  const f0 = Math.floor(x);
+  const f1 = Math.min(FRAMES - 1, f0 + 1);
+  const t = x - f0;
+  for (let c = 0; c < CHANNELS; c++) {
+    const a = data[f0 * CHANNELS + c] as number;
+    if (Number.isNaN(a)) continue;
+    out[c] = (out[c] as number) + (a + ((data[f1 * CHANNELS + c] as number) - a) * t) * w;
+  }
+  return out;
+}
+
 /** Blend weight of a new action `age` seconds after it starts (eased, 0.3 s). */
 export function fadeIn(age: number): number {
   const x = Math.max(0, Math.min(1, age / 0.3));
