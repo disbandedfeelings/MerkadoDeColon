@@ -135,6 +135,7 @@ void main() {
 }`;
 
 const frag = /* glsl */ `
+#define PI 3.141592653589793
 uniform vec3 uTop;
 uniform vec3 uHorizon;
 uniform vec3 uCloud;
@@ -146,7 +147,18 @@ uniform float uCover;
 uniform vec3 uMoon;
 uniform vec3 uSunCol;
 uniform float uNight;
+uniform float uPhys;
 varying vec3 vDir;
+uniform sampler2D uSkyLut;
+// The clear sky from the lookup table: x = bearing from the sun (0..pi), y = sqrt of the
+// elevation (more rows near the horizon).
+vec3 physSky(vec3 d, vec3 sd) {
+  float el = asin(clamp(d.y, 0.0, 1.0));
+  vec2 a = normalize(d.xz + vec2(1e-5, 0.0));
+  vec2 b = normalize(sd.xz + vec2(1e-5, 0.0));
+  float phi = acos(clamp(dot(a, b), -1.0, 1.0));
+  return texture2D(uSkyLut, vec2(phi / PI, sqrt(el / (0.5 * PI)))).rgb;
+}
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float hash3(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
 float noise(vec2 p) {
@@ -168,6 +180,11 @@ void main() {
   vec3 sd = normalize(uSun);
   float s = max(0.0, dot(d, sd));
   col += uHorizon * pow(s, 8.0) * 0.6 * uGlow;
+  // Daylight: the physically scattered sky (the ground below the horizon stays dim).
+  if (uPhys > 0.001) {
+    vec3 phys = physSky(d, sd) * mix(1.0, 0.55, smoothstep(0.0, -0.25, h));
+    col = mix(col, phys, uPhys);
+  }
   // Stars, the moon and the sun disc sit behind the clouds.
   float clear = 1.0 - 0.9 * uCover;
   if (h > 0.0) {
@@ -273,6 +290,8 @@ export class Sky {
   private a = new THREE.Color();
   private b = new THREE.Color();
   private sunV = new THREE.Vector3();
+  private look = new THREE.Vector3();
+  private physCol = new THREE.Color();
   // Image-based lighting: the same sky, rendered into a prefiltered environment map.
   private envScene = new THREE.Scene();
   private pmrem: THREE.PMREMGenerator | null = null;
@@ -338,12 +357,25 @@ export class Sky {
     this.u.uCover!.value = rain;
     this.u.uTime!.value = time;
     this.u.uGlow!.value = Math.max(dusk, night * 0.5) * (1 - rain * 0.6);
-    this.horizon.copy(this.u.uHorizon!.value as THREE.Color);
     const sun = sunDirection(hour, this.sunV);
     (this.u.uSun!.value as THREE.Vector3).copy(sun);
-    // White-gold in the afternoon, deep orange as it touches the roofs.
-    const low = 1 - THREE.MathUtils.smoothstep(sun.y, 0.02, 0.45);
-    (this.u.uSunCol!.value as THREE.Color).set('#FFF1D6').lerp(this.a.set('#FF8A3A'), low);
+    // How much of the physical sky shows: all of it by day, fading with the dark (and as
+    // the sun sinks under the horizon) and under rain cloud.
+    const phys = (1 - THREE.MathUtils.smoothstep(night, 0.3, 0.85)) * (1 - 0.85 * rain) * THREE.MathUtils.smoothstep(sun.y, -0.1, 0.03);
+    this.u.uPhys!.value = phys;
+    // Haze colour: the sky right at the horizon, the way the camera is looking, so far
+    // buildings fade into the sky behind them.
+    this.horizon.copy(this.u.uHorizon!.value as THREE.Color);
+    if (phys > 0.001) {
+      camera.getWorldDirection(this.look);
+      this.look.y = 0.02;
+      if (this.look.x * this.look.x + this.look.z * this.look.z < 1e-6) this.look.set(0, 0.02, -1);
+      this.horizon.lerp(atmosphere(this.look.normalize(), sun, this.physCol), phys);
+    }
+    // The sun disc: white-gold high up, deep orange as the air thickens near the horizon.
+    const tr = sunTransmittance(sun, this.physCol);
+    const peak = Math.max(tr.r, tr.g, tr.b, 1e-4);
+    (this.u.uSunCol!.value as THREE.Color).setRGB(tr.r / peak, tr.g / peak, tr.b / peak);
     this.u.uNight!.value = THREE.MathUtils.smoothstep(night, 0.35, 0.8);
     // Shadows follow the sun, then swing over to the moon as it gets dark.
     const k = THREE.MathUtils.smoothstep(night, 0.35, 0.75);
