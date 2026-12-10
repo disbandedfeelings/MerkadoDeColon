@@ -8,7 +8,9 @@ export function hash2(x: number, y: number): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-export function paintTile(g: CanvasRenderingContext2D, d: District, x: number, y: number): void {
+/** fine = false skips the grain, grout and plank lines (the 3D view draws those itself
+ * from its high-resolution surface layers); colours and road markings stay. */
+export function paintTile(g: CanvasRenderingContext2D, d: District, x: number, y: number, fine = true): void {
   const t = d.ground[idx(d, x, y)] ?? 0;
   const px = x * TILE;
   const py = y * TILE;
@@ -20,7 +22,7 @@ export function paintTile(g: CanvasRenderingContext2D, d: District, x: number, y
       g.fillStyle = PAL.asphalt;
       g.fillRect(px, py, TILE, TILE);
       g.fillStyle = 'rgba(255,255,255,0.04)';
-      for (let i = 0; i < 4; i++) g.fillRect(px + hash2(x * 7 + i, y) * 30, py + hash2(x, y * 5 + i) * 30, 2, 2);
+      if (fine) for (let i = 0; i < 4; i++) g.fillRect(px + hash2(x * 7 + i, y) * 30, py + hash2(x, y * 5 + i) * 30, 2, 2);
       if (t === Tile.ASPHALT_YELLOW) {
         g.fillStyle = PAL.yellow;
         g.fillRect(px, py + TILE - 6, TILE, 2);
@@ -41,6 +43,7 @@ export function paintTile(g: CanvasRenderingContext2D, d: District, x: number, y
     case Tile.SIDEWALK: {
       g.fillStyle = h < 0.5 ? '#77706A' : '#726B65';
       g.fillRect(px, py, TILE, TILE);
+      if (!fine) break;
       g.strokeStyle = 'rgba(0,0,0,0.18)';
       g.lineWidth = 1;
       const off = y % 2 === 0 ? 0 : 8;
@@ -62,11 +65,12 @@ export function paintTile(g: CanvasRenderingContext2D, d: District, x: number, y
       g.fillStyle = h < 0.5 ? '#3B404C' : '#383D48';
       g.fillRect(px, py, TILE, TILE);
       g.fillStyle = 'rgba(255,255,255,0.03)';
-      g.fillRect(px, py + 15, TILE, 2);
+      if (fine) g.fillRect(px, py + 15, TILE, 2);
       break;
     case Tile.FLOOR_WOOD:
       g.fillStyle = '#9A6B42';
       g.fillRect(px, py, TILE, TILE);
+      if (!fine) break;
       g.fillStyle = 'rgba(0,0,0,0.15)';
       for (let yy = 0; yy < TILE; yy += 8) g.fillRect(px, py + yy, TILE, 1);
       g.fillRect(px + ((y * 11) % 3) * 10, py, 1, TILE);
