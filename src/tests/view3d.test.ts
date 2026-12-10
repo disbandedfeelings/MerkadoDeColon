@@ -70,7 +70,8 @@ describe('street names and looks', () => {
 import { readFileSync } from 'node:fs';
 import { DISHES } from '../data/dishes';
 import { MAX_VOICES, VOICE_CAPS, pickVoices, type SoundEmitter } from '../engine/spatial';
-import { actLimbs, blinking, vendorAct } from '../render/three/chars';
+import { CharacterBatch, SKEL, blinking, buildOf, chestRoll, vendorAct } from '../render/three/chars';
+import { BAKED, BAKED_SHOTS, CH, FRAMES, CHANNELS, addShot, fadeIn, poseAt, stepLength, type ClipName } from '../render/three/clips';
 import { cookTint, dishModelKey } from '../render/three/food3d';
 import { followK, introEase } from '../render/three/camera3p';
 import { clampPhoto, focusDistance, photoFileName } from '../render/three/photo';
@@ -138,11 +139,13 @@ describe('vendors and characters', () => {
   it('action poses stay in a sane range', () => {
     for (const act of ['idle', 'fan', 'chop', 'wave', 'eat', 'carry', 'umbrella', 'dance', 'drum'] as const)
       for (let t = 0; t < 5; t += 0.37) {
-        const l = actLimbs(act, t, 0.3, 0.5);
-        for (const v of [l.armR, l.armL, l.legR, l.legL]) expect(Math.abs(v)).toBeLessThan(Math.PI);
-        expect(l.bob).toBeGreaterThanOrEqual(0);
+        const p = poseAt({ act, t, phase: 0.5, gait: t * 0.7, walk: 0.8 });
+        for (const v of p) expect(Math.abs(v)).toBeLessThan(Math.PI);
+        expect(p[CH.bob]).toBeGreaterThanOrEqual(0);
       }
-    expect(actLimbs('carry', 1, 0).armR).toBeLessThan(-0.9);
+    // Carrying: forearms held out in front (shoulder plus elbow well past 80 degrees).
+    const carry = poseAt({ act: 'carry', t: 1 });
+    expect((carry[CH.armR] as number) + (carry[CH.elbowR] as number)).toBeLessThan(-1.4);
   });
 
   it('blinks are short and rare', () => {
@@ -212,7 +215,7 @@ describe('character batch', () => {
     const batch = new CharacterBatch(kit as unknown as ConstructorParameters<typeof CharacterBatch>[0]);
     for (const n of [10, 70, 175, 300]) {
       batch.begin();
-      for (let i = 0; i < n; i++) batch.add({ x: i, y: 0, yaw: 0, swing: 0.3, bob: 0, seated: i % 4 === 0, look: charLook(i) });
+      for (let i = 0; i < n; i++) batch.add({ x: i, y: 0, yaw: 0, gait: i * 0.1, walk: 0.8, bob: 0, seated: i % 4 === 0, look: charLook(i) });
       batch.end();
       for (const mesh of batch.group.children as InstanceType<typeof THREE.InstancedMesh>[]) {
         expect(mesh.count).toBeLessThanOrEqual(mesh.instanceMatrix.count);

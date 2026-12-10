@@ -1,22 +1,18 @@
-// Every person on screen (you, passers-by, customers, vendors) drawn as blocky Blender
-// parts in one InstancedMesh per part: a dozen draw calls for the whole crowd. Each
-// part is tinted per instance (skin, shirt, pants, hair, hat) and posed from its pivot.
+// Every person on screen (you, passers-by, customers, vendors). The body is one skinned
+// Blender mesh (chr_body) with a 10-bone skeleton - hips, knees, shoulders, elbows and the
+// chest bend smoothly - skinned on the GPU so the whole crowd is a single instanced draw:
+// each instance carries its joint angles and its skin / shirt / pants / shoe colours, plus
+// sleeve and trouser length. Poses come from keyed motion clips (clips.ts), blended per
+// character. Head, hair and hats ride on the neck, the apron on the chest; each is a
+// rigid part in one InstancedMesh per part. Without the kit, the old box parts stand in.
 import * as THREE from 'three';
+import { CH, CHANNELS, type ClipName, type Pose, type ShotName, addShot, fadeIn, poseAt } from './clips';
 import type { Kit } from './kit';
 import { type HatKind, type Look, hashInt } from './names3d';
 
 /** What a character is doing with its arms (and body). */
-export type Act = 'idle' | 'fan' | 'chop' | 'wave' | 'eat' | 'carry' | 'umbrella' | 'dance' | 'drum';
+export type Act = Exclude<ClipName, 'walk' | 'sit'>;
 
-export interface Limbs {
-  /** Right / left arm and leg angles about the shoulder / hip (radians, negative = forward). */
-  armR: number;
-  armL: number;
-  legR: number;
-  legL: number;
-  /** Extra body lift (m). */
-  bob: number;
-}
 /** The skeleton (metres, model space: faces +Z, y up). Must match chr_body in
  * build_models.py (SK_*). L = +X is the character's left. */
 export const SKEL = {
@@ -32,40 +28,9 @@ export const SKEL = {
   forearmGrip: 0.33,
 };
 
-/** Arm and leg angles for an action at time t (s); `phase` staggers characters. */
-export function actLimbs(act: Act, t: number, swing: number, phase = 0): Limbs {
-  const walkArm = swing * 0.8;
-  const base: Limbs = { armR: walkArm, armL: -walkArm, legR: -swing, legL: swing, bob: 0 };
-  const tt = t + phase;
-  switch (act) {
-    case 'fan': // fanning the coals with the right hand
-      return { ...base, armR: -1.25 + Math.sin(tt * 13) * 0.32, armL: -0.35 };
-    case 'chop': // knife coming down on the board
-      return { ...base, armR: -0.75 + Math.abs(Math.sin(tt * 8)) * -0.45, armL: -0.55 };
-    case 'wave': // arm up, hand waving
-      return { ...base, armR: -2.75 + Math.sin(tt * 9) * 0.28 };
-    case 'eat': {
-      // Spoon from plate to mouth once per cycle (1.2 - 2 s, by phase).
-      const period = 1.2 + (Math.abs(phase * 97) % 0.8);
-      const k = (tt % period) / period;
-      const lift = k < 0.35 ? Math.sin((k / 0.35) * Math.PI) : 0;
-      return { ...base, armR: -0.55 - lift * 1.35, armL: -0.55 };
-    }
-    case 'carry':
-      return { ...base, armR: -1.1, armL: -1.1 };
-    case 'umbrella':
-      return { ...base, armR: -1.25, armL: -walkArm };
-    case 'dance': {
-      const s = Math.sin(tt * 6);
-      return { armR: -2.4 + s * 0.6, armL: -2.4 - s * 0.6, legR: s * 0.35, legL: -s * 0.35, bob: Math.abs(s) * 0.08 };
-    }
-    case 'drum': {
-      const s = Math.sin(tt * 14);
-      return { ...base, armR: -1.0 + s * 0.35, armL: -1.0 - s * 0.35 };
-    }
-    default:
-      return base;
-  }
+/** The chest leans against the pelvis roll, keeping the shoulders nearly level. */
+export function chestRoll(p: Pose): number {
+  return -0.8 * (p[CH.roll] as number);
 }
 
 /** A stall vendor's standing job: grill stalls fan the coals, others chop or mind the
@@ -85,10 +50,16 @@ export interface CharDraw {
   x: number;
   y: number;
   yaw: number;
-  /** Walk swing (radians at the hip), 0 when standing. */
-  swing: number;
-  /** Vertical bob of the whole body (m). */
+  /** Stable id (for blending between actions and easing the head); without one, actions
+   * switch instantly. */
+  id?: string;
+  /** Gait cycle position (cycles, 1 = two steps) and how much it walks (0 .. ~1.4). */
+  gait?: number;
+  walk?: number;
+  /** Extra lift of the whole body (m), on top of the clip's own bounce. */
   bob: number;
+  /** A point (map metres) to turn the head toward, when it's in front. */
+  lookAt?: { x: number; y: number };
   seated: boolean;
   look: Look;
   apron?: string;
@@ -295,22 +266,132 @@ export class CharacterBatch {
   private root = new THREE.Matrix4();
   private local = new THREE.Matrix4();
   private rot = new THREE.Matrix4();
+  private scale = new THREE.Matrix4();
+  private chest = new THREE.Matrix4();
+  private head = new THREE.Matrix4();
   private col = new THREE.Color();
   private kitVersion = -1;
+  /** Per-character blend state, by id: the action playing, since when, the pose it
+   * started from, and the eased head turn. */
+  private states = new Map<
+    string,
+    { act: string; since: number; from: Pose; last: Pose; turn: number; t: number; seen: boolean; walking: boolean; shot: ShotName | null; shotAt: number }
+  >();
+  private poses = new WeakMap<CharDraw, Pose>();
+  private scratch = new Float32Array(CHANNELS);
+  /** Skin, shirt and pants as linear RGB, parsed once per look. */
+  private rgb = new WeakMap<Look, Float32Array>();
+
+  private rgbOf(L: Look): Float32Array {
+    let v = this.rgb.get(L);
+    if (!v) {
+      v = new Float32Array(9);
+      [L.skin, L.shirt, L.pants].forEach((hex, k) => {
+        this.col.set(hex);
+        v?.set([this.col.r, this.col.g, this.col.b], k * 3);
+      });
+      this.rgb.set(L, v);
+    }
+    return v;
+  }
 
   constructor(private kit: Kit) {}
 
-  /** World position of a hand tip for a character drawn with these limbs.
+  /** The pose a character is drawn with this frame (computed once, on add). */
+  poseOf(c: CharDraw): Pose {
+    return this.poses.get(c) ?? this.evaluate(c);
+  }
+
+  /** World position of a hand (its grip) for a character added this frame.
    * side +1 = left hand, -1 = right hand. */
-  static handAt(c: { x: number; y: number; yaw: number; bob: number }, side: 1 | -1, angle: number, out: THREE.Vector3): THREE.Vector3 {
-    const reach = 0.6;
-    // Local (model faces +Z): shoulder at (0.355 side, 1.36, 0), arm rotated about X.
-    const lx = 0.355 * side;
-    const ly = 1.36 - reach * Math.cos(angle);
-    const lz = -reach * Math.sin(angle);
+  hand(c: CharDraw, side: 1 | -1, out: THREE.Vector3): THREE.Vector3 {
+    return CharacterBatch.handAt(c, side, this.poseOf(c), out);
+  }
+
+  /** World position of a hand (its grip) for a character in pose p: shoulder, upper arm
+   * to the elbow, forearm to the grip, all carried by the chest. */
+  static handAt(c: { x: number; y: number; yaw: number; bob: number; look?: Look; seated?: boolean }, side: 1 | -1, p: Pose, out: THREE.Vector3): THREE.Vector3 {
+    const bd = c.look ? buildOf(c.look) : { height: 1, girth: 1 };
+    const arm = p[side === 1 ? CH.armL : CH.armR] as number;
+    const elbow = p[side === 1 ? CH.elbowL : CH.elbowR] as number;
+    let x = SKEL.shoulderX * side;
+    let y = SKEL.shoulderY - SKEL.upperArm * Math.cos(arm) - SKEL.forearmGrip * Math.cos(arm + elbow) - SKEL.chestY;
+    let z = -SKEL.upperArm * Math.sin(arm) - SKEL.forearmGrip * Math.sin(arm + elbow);
+    // Chest lean (about X), then twist (about Y), through the waist.
+    const lc = Math.cos(p[CH.lean] as number);
+    const ls = Math.sin(p[CH.lean] as number);
+    [y, z] = [lc * y - ls * z, ls * y + lc * z];
+    const rc = Math.cos(chestRoll(p));
+    const rs = Math.sin(chestRoll(p));
+    [x, y] = [rc * x - rs * y, rs * x + rc * y];
+    const tc = Math.cos(p[CH.twist] as number);
+    const ts = Math.sin(p[CH.twist] as number);
+    [x, z] = [tc * x + ts * z, -ts * x + tc * z];
+    y += SKEL.chestY - SKEL.hipY;
+    // Pelvis roll about the hips, then its sideways shift.
+    const pc = Math.cos(p[CH.roll] as number);
+    const ps = Math.sin(p[CH.roll] as number);
+    [x, y] = [pc * x - ps * y + (p[CH.shift] as number), ps * x + pc * y + SKEL.hipY];
+    const lift = (c.seated ? -0.36 : c.bob + (p[CH.bob] as number)) + y;
     const cy = Math.cos(c.yaw);
     const sy = Math.sin(c.yaw);
-    return out.set(c.x + cy * lx + sy * lz, c.bob + ly, c.y - sy * lx + cy * lz);
+    const gx = x * bd.girth;
+    const gz = z * bd.girth;
+    return out.set(c.x + cy * gx + sy * gz, lift * bd.height, c.y - sy * gx + cy * gz);
+  }
+
+  /** Work out c's pose: its clips, faded in from the last action, head eased. */
+  private evaluate(c: CharDraw): Pose {
+    const t = c.t ?? 0;
+    const act: ClipName = c.seated && (!c.act || c.act === 'idle' || c.act === 'eat') ? 'sit' : (c.act ?? 'idle');
+    const p = poseAt({ act, t, phase: c.phase, gait: c.gait, walk: c.seated ? 0 : c.walk });
+    if (c.seated && c.act === 'eat') {
+      // Eating at the table: the eat clip's arms and head over the seated legs.
+      const e = poseAt({ act: 'eat', t, phase: c.phase }, this.scratch);
+      for (const ch of [CH.armL, CH.armR, CH.elbowL, CH.elbowR, CH.nod]) p[ch] = e[ch] as number;
+      p[CH.lean] = 0.1;
+    }
+    let turn = p[CH.turn] as number;
+    if (c.lookAt) {
+      // Turn the head toward the point when it's within reach of a glance.
+      const dx = c.lookAt.x - c.x;
+      const dy = c.lookAt.y - c.y;
+      let a = Math.atan2(dx, dy) - c.yaw;
+      a = Math.atan2(Math.sin(a), Math.cos(a)) - (p[CH.twist] as number);
+      if (Math.abs(a) < 1.9) turn = Math.max(-1.1, Math.min(1.1, a));
+    }
+    if (c.id) {
+      const key = `${act}|${c.seated ? 1 : 0}`;
+      let st = this.states.get(c.id);
+      if (!st) {
+        st = { act: key, since: -1e9, from: p.slice(), last: p.slice(), turn, t, seen: true, walking: (c.walk ?? 0) > 0.35, shot: null, shotAt: 0 };
+        this.states.set(c.id, st);
+      }
+      st.seen = true;
+      if (st.act !== key) {
+        // A new action: start from where the body is now and blend over.
+        st.from.set(st.last);
+        st.act = key;
+        st.since = t;
+      }
+      // Setting off or stopping plays a short one-shot on top.
+      const walking = !c.seated && (c.walk ?? 0) > 0.35;
+      if (walking !== st.walking) {
+        st.walking = walking;
+        st.shot = walking ? 'start' : 'stop';
+        st.shotAt = t;
+      }
+      if (st.shot) addShot(st.shot, t - st.shotAt, p, act === 'dance' ? 0 : 1);
+      const w = fadeIn(t - st.since);
+      if (w < 1) for (let i = 0; i < CHANNELS; i++) p[i] = (st.from[i] as number) + ((p[i] as number) - (st.from[i] as number)) * w;
+      const dt = Math.max(0, Math.min(0.1, t - st.t));
+      st.turn += (turn - st.turn) * Math.min(1, dt * 6);
+      st.t = t;
+      p[CH.turn] = st.turn;
+      st.last.set(p);
+    } else p[CH.turn] = turn;
+    this.poses.set(c, p);
+    return p;
   }
 
   /** Characters drawn this frame (for name tags). */
@@ -320,10 +401,12 @@ export class CharacterBatch {
 
   begin(): void {
     this.list.length = 0;
+    for (const st of this.states.values()) st.seen = false;
   }
 
   add(c: CharDraw): void {
     this.list.push(c);
+    this.evaluate(c);
   }
 
   private build(cap: number): void {
@@ -368,6 +451,8 @@ export class CharacterBatch {
       this.body = b;
     }
     for (const id of PARTS) {
+      // The skinned body replaces the torso, sleeve, hand and leg boxes.
+      if (this.body && (id === 'torso' || id === 'sleeve' || id === 'hand' || id === 'leg')) continue;
       const part = this.kit.part(`chr_${id}`);
       let geo: THREE.BufferGeometry;
       let pivot: THREE.Vector3;
@@ -396,12 +481,12 @@ export class CharacterBatch {
     }
   }
 
-  private put(id: PartId, side: number, angle: number, color: string): void {
+  private put(id: PartId, side: number, angle: number, color: string, parent = this.root): void {
     const s = this.slots.get(id);
     if (!s || s.used >= s.cap) return;
     this.local.makeTranslation(s.pivot.x * side, s.pivot.y, s.pivot.z);
     if (angle) this.local.multiply(this.rot.makeRotationX(angle));
-    this.m.multiplyMatrices(this.root, this.local);
+    this.m.multiplyMatrices(parent, this.local);
     s.mesh.setMatrixAt(s.used, this.m);
     s.mesh.setColorAt(s.used, this.col.set(color));
     s.used++;
@@ -409,42 +494,78 @@ export class CharacterBatch {
 
   /** Write every character added since begin() into the instance buffers. */
   end(): void {
+    for (const [id, st] of this.states) if (!st.seen) this.states.delete(id);
     const n = this.list.length;
     if (n > this.cap || this.kitVersion !== this.kit.version || !this.slots.size) this.build(Math.max(64, Math.ceil(n / 64) * 64, this.cap));
     for (const s of this.slots.values()) s.used = 0;
     if (this.body) this.body.used = 0;
     for (const c of this.list) {
-      const limbs = c.seated && (!c.act || c.act === 'idle' || c.act === 'eat') ? null : actLimbs(c.act ?? 'idle', c.t ?? 0, c.swing, c.phase ?? 0);
-      const lift = c.seated ? -0.36 : c.bob + (limbs?.bob ?? 0);
-      this.root.makeRotationY(c.yaw).setPosition(c.x, lift, c.y);
+      const p = this.poseOf(c);
+      const lift = c.seated ? -0.36 : c.bob + (p[CH.bob] as number);
       const L = c.look;
-      let legA: number, legB: number, armA: number, armB: number;
-      if (c.seated) {
-        legA = legB = -1.45;
-        const eat = c.act === 'eat' ? actLimbs('eat', c.t ?? 0, 0, c.phase ?? 0) : null;
-        armB = eat ? eat.armR : -0.55; // right arm = side -1
-        armA = -0.55;
-      } else {
-        const l = limbs as Limbs;
-        // side +1 is the character's left (it faces +Z).
-        legA = l.legL;
-        legB = l.legR;
-        armA = l.armL;
-        armB = l.armR;
+      const bd = buildOf(L);
+      this.root.makeRotationY(c.yaw).setPosition(c.x, lift * bd.height, c.y);
+      this.root.multiply(this.scale.makeScale(bd.girth, bd.height, bd.girth));
+      // Hip sway: the pelvis shifts sideways and rolls about the hips, carrying the body.
+      this.root.multiply(this.local.makeTranslation(p[CH.shift] as number, SKEL.hipY, 0));
+      this.root.multiply(this.rot.makeRotationZ(p[CH.roll] as number)).multiply(this.local.makeTranslation(0, -SKEL.hipY, 0));
+      // Chest (lean, roll back level, twist, through the waist) and head (nod, then turn).
+      this.chest.multiplyMatrices(this.root, this.local.makeTranslation(0, SKEL.chestY, 0));
+      this.chest.multiply(this.rot.makeRotationY(p[CH.twist] as number)).multiply(this.rot.makeRotationZ(chestRoll(p))).multiply(this.rot.makeRotationX(p[CH.lean] as number));
+      this.chest.multiply(this.local.makeTranslation(0, -SKEL.chestY, 0));
+      this.head.multiplyMatrices(this.chest, this.local.makeTranslation(0, SKEL.neckY, 0));
+      this.head.multiply(this.rot.makeRotationY(p[CH.turn] as number)).multiply(this.rot.makeRotationX(p[CH.nod] as number));
+      this.head.multiply(this.local.makeTranslation(0, -SKEL.neckY, 0));
+      // Joint angles; side +1 is the character's left (it faces +Z).
+      const legA = p[CH.legL] as number;
+      const legB = p[CH.legR] as number;
+      const armA = p[CH.armL] as number;
+      const armB = p[CH.armR] as number;
+      const kneeA = p[CH.kneeL] as number;
+      const kneeB = p[CH.kneeR] as number;
+      const elbowA = p[CH.elbowL] as number;
+      const elbowB = p[CH.elbowR] as number;
+      const b = this.body;
+      if (b && b.used < b.cap) {
+        const i = b.used++;
+        b.mesh.setMatrixAt(i, this.root);
+        const i4 = i * 4;
+        const i3 = i * 3;
+        b.legs[i4] = legA;
+        b.legs[i4 + 1] = legB;
+        b.legs[i4 + 2] = kneeA;
+        b.legs[i4 + 3] = kneeB;
+        b.arms[i4] = armA;
+        b.arms[i4 + 1] = armB;
+        b.arms[i4 + 2] = elbowA;
+        b.arms[i4 + 3] = elbowB;
+        b.spine[i3] = p[CH.lean] as number;
+        b.spine[i3 + 1] = p[CH.twist] as number;
+        b.spine[i3 + 2] = chestRoll(p);
+        const rgb = this.rgbOf(L);
+        for (let k = 0; k < 3; k++) {
+          b.skin[i3 + k] = rgb[k] as number;
+          b.shirt[i3 + k] = rgb[3 + k] as number;
+          b.pants[i3 + k] = rgb[6 + k] as number;
+        }
+        b.extra[i4] = bd.shoe;
+        b.extra[i4 + 1] = bd.longSleeves;
+        b.extra[i4 + 2] = bd.longPants;
+      } else if (!b) {
+        this.put('leg', 1, legA, L.pants);
+        this.put('leg', -1, legB, L.pants);
+        this.put('torso', 1, 0, L.shirt, this.chest);
+        this.put('sleeve', 1, armA, L.shirt, this.chest);
+        this.put('hand', 1, armA, L.skin, this.chest);
+        this.put('sleeve', -1, armB, L.shirt, this.chest);
+        this.put('hand', -1, armB, L.skin, this.chest);
       }
-      this.put('leg', 1, legA, L.pants);
-      this.put('leg', -1, legB, L.pants);
-      this.put('torso', 1, 0, L.shirt);
-      this.put('sleeve', 1, armA, L.shirt);
-      this.put('hand', 1, armA, L.skin);
-      this.put('sleeve', -1, armB, L.shirt);
-      this.put('hand', -1, armB, L.skin);
-      this.put('head', 1, 0, L.skin);
-      if (c.blink && !c.far) this.put('blink', 1, 0, L.skin);
+      this.put('head', 1, 0, L.skin, this.head);
+      if (c.blink && !c.far) this.put('blink', 1, 0, L.skin, this.head);
       const hat: HatKind = L.hat;
-      if (hat !== 'none') this.put(`hat_${hat}`, 1, 0, L.hatColor);
-      if (!c.far && (hat === 'none' || hat === 'bandana' || L.style === 2)) this.put(`hair_${Math.max(0, Math.min(2, L.style))}` as PartId, 1, 0, L.hair);
-      if (c.apron) this.put('apron', 1, 0, c.apron);
+      if (hat !== 'none') this.put(`hat_${hat}`, 1, 0, L.hatColor, this.head);
+      if (!c.far && (hat === 'none' || hat === 'bandana' || L.style === 2)) this.put(`hair_${Math.max(0, Math.min(2, L.style))}` as PartId, 1, 0, L.hair, this.head);
+      if (c.apron) this.put('apron', 1, 0, c.apron, this.chest);
       if (c.bag && !c.far) this.put('bag', 1, 0, L.bagColor);
     }
     if (this.body) {
