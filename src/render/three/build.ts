@@ -9,6 +9,7 @@ import { hash2, paintDecal, paintTile } from '../groundPaint';
 import { GRILL_CATEGORIES } from '../soundscape';
 import type { Kit } from './kit';
 import { hashInt, shopName, stallName } from './names3d';
+import { type GroundFx, patchGround, tileLayerMap } from './groundDetail';
 import { PBR_ATTR } from './pbr';
 import { SWAY_ATTR, makeSway } from './wind';
 import { EMOJI, FONT, SignAtlas, canvasTex, glowTexture, textPlane } from './tex';
@@ -39,6 +40,8 @@ export interface Built {
   key: string;
   group: THREE.Group;
   ground: THREE.MeshStandardMaterial;
+  /** Wetness, rain and time for the street shader. */
+  groundFx: GroundFx;
   /** Lit window panes and shopfronts (colour follows the clock). */
   glassLit: THREE.MeshBasicMaterial;
   /** Stall boards and shop signs (one atlas). */
@@ -684,7 +687,7 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
   const S = Math.min(32, Math.floor(4096 / Math.max(d.w, d.h)));
   const groundTex = canvasTex(d.w * S, d.h * S, (g) => {
     g.scale(S / TILE, S / TILE);
-    for (let y = 0; y < d.h; y++) for (let x = 0; x < d.w; x++) paintTile(g, d, x, y);
+    for (let y = 0; y < d.h; y++) for (let x = 0; x < d.w; x++) paintTile(g, d, x, y, false);
     for (const dc of d.decals) paintDecal(g, dc.kind, dc.x, dc.y, dc.w, dc.h);
   });
   groundTex.anisotropy = 8;
@@ -708,6 +711,10 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
   // Transparent (opacity 1 when dry) so mirrored signs and bulbs under the street can
   // show through it when it rains: cheap wet-street reflections.
   const ground = new THREE.MeshStandardMaterial({ map: groundTex, emissiveMap: glowMap, emissive: new THREE.Color('#FFFFFF'), emissiveIntensity: 0, transparent: true, roughness: 0.92 });
+  // High-resolution surface detail per tile (asphalt, pavers, concrete, planks, tiles),
+  // wet gloss, puddles and rain ripples: see groundDetail.ts.
+  const tileMap = tileLayerMap(d.ground, d.w, d.h);
+  const groundFx = patchGround(ground, tileMap, d.w, d.h);
   const plane = new THREE.Mesh(new THREE.PlaneGeometry(d.w, d.h), ground);
   plane.rotation.x = -Math.PI / 2;
   plane.position.set(d.w / 2, 0, d.h / 2);
@@ -1162,6 +1169,7 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
     key: '',
     group,
     ground,
+    groundFx,
     glassLit,
     signs: signs?.material ?? null,
     animated,
@@ -1181,6 +1189,7 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
     dispose() {
       groundTex.dispose();
       glowMap.dispose();
+      tileMap.dispose();
       for (const a of animated) a.tex.dispose();
       halos.dispose();
       for (const x of disposables) x.dispose();
