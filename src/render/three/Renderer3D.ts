@@ -757,7 +757,9 @@ export class Renderer3D implements WorldRenderer {
       const far = Math.hypot(v.x - cam.x, v.y - cam.z) > CHAR_LOD;
       // Now and then a vendor waves at someone walking by.
       if (act === 'idle' && !far && hashInt(i, Math.floor(t / 2.5)) % 3 === 0 && this.someoneNear(v.x, v.y, 3, px, py)) act = 'wave';
-      this.chars.add({ x: v.x, y: v.y, yaw: v.yaw, swing: 0, bob: 0, seated: false, look: charLook(v.variant), apron: i % 3 === 0 ? '#FFF8E7' : undefined, act, t, phase: (hashInt(i, 9) % 100) / 37, blink: blinking(t, 5000 + i), far });
+      // Vendors look up at you as you pass.
+      const lookAt = !far && Math.hypot(px - v.x, py - v.y) < 4 ? { x: px, y: py } : undefined;
+      this.chars.add({ id: `v${i}`, x: v.x, y: v.y, yaw: v.yaw, bob: 0, seated: false, look: charLook(v.variant), apron: i % 3 === 0 ? '#FFF8E7' : undefined, act, t, phase: (hashInt(i, 9) % 100) / 37, blink: blinking(t, 5000 + i), far, lookAt });
       this.tags.push({ x: v.x, y: v.y, name: pedName(5000 + i) });
       if (grill && !far && Math.hypot(v.gx - cam.x, v.gy - cam.z) < SMOKE_RANGE && Math.random() < frameDt * 3.2)
         this.smoke.emit({ x: v.gx + (Math.random() - 0.5) * 0.6, y: 1.05, z: v.gy + (Math.random() - 0.5) * 1.6, vy: 0.55, size0: 0.3, size1: 1.8, life: 3.4, color: '#ADA8A0', alpha: 0.34, windK: 0.7, drag: 0.25, gravity: -0.04 });
@@ -770,7 +772,9 @@ export class Renderer3D implements WorldRenderer {
       const a = this.pose(`p${p.id}`, p.dir, x, y, p.pause <= 0, frameDt, p.pos.x - p.prev.x, p.pos.y - p.prev.y, 1 + 0.25 * rain);
       const far = Math.abs(x - cam.x) + Math.abs(y - cam.z) > CHAR_LOD;
       const umbrella = hashInt(p.id, 77) % 10 < umbrellaShare;
-      const c = { x, y, yaw: a.yaw, swing: a.swing, bob: a.bob, seated: false, look: charLook(p.variant), bag: p.bag, blink: blinking(t, p.id), far, act: (umbrella ? 'umbrella' : 'idle') as Act, t };
+      // Passers-by glance at you when close.
+      const lookAt = !far && Math.abs(px - x) + Math.abs(py - y) < 3 ? { x: px, y: py } : undefined;
+      const c: CharDraw = { id: `p${p.id}`, x, y, yaw: a.yaw, gait: a.gait, walk: a.walk, bob: 0, seated: false, look: charLook(p.variant), bag: p.bag, blink: blinking(t, p.id), far, act: umbrella ? 'umbrella' : 'idle', t, phase: (p.id % 17) * 0.47, lookAt };
       this.chars.add(c);
       if (umbrella) {
         const hand = this.chars.hand(c, -1, this.tv);
