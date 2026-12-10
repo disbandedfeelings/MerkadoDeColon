@@ -268,9 +268,27 @@ interface Slot {
   cap: number;
 }
 
+/** The skinned body: one InstancedMesh and its per-instance arrays. */
+interface Body {
+  mesh: THREE.InstancedMesh;
+  legs: Float32Array;
+  arms: Float32Array;
+  spine: Float32Array;
+  skin: Float32Array;
+  shirt: Float32Array;
+  pants: Float32Array;
+  extra: Float32Array;
+  used: number;
+  cap: number;
+}
+
 export class CharacterBatch {
   readonly group = new THREE.Group();
   private slots = new Map<PartId, Slot>();
+  private body: Body | null = null;
+  /** Lit body material (region tints) and its shadow-depth twin, both skinned. */
+  private bodyMat = patchSkinning(new THREE.MeshStandardMaterial({ vertexColors: true }), true);
+  private bodyDepth = patchSkinning(new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking }));
   private cap = 0;
   private list: CharDraw[] = [];
   private m = new THREE.Matrix4();
@@ -314,8 +332,41 @@ export class CharacterBatch {
       s.mesh.dispose();
     }
     this.slots.clear();
+    if (this.body) {
+      this.group.remove(this.body.mesh);
+      this.body.mesh.geometry.dispose();
+      this.body.mesh.dispose();
+      this.body = null;
+    }
     this.cap = cap;
     this.kitVersion = this.kit.version;
+    const bodyPart = this.kit.part('chr_body');
+    if (bodyPart && bodyPart.geo.getAttribute(SKIN_ATTR)) {
+      const geo = new THREE.BufferGeometry();
+      for (const name of ['position', 'normal', 'color', SKIN_ATTR]) {
+        const a = bodyPart.geo.getAttribute(name);
+        if (a) geo.setAttribute(name, a);
+      }
+      geo.setIndex(bodyPart.geo.getIndex());
+      const mk = (n: number) => new Float32Array(cap * n);
+      const b: Body = { mesh: new THREE.InstancedMesh(geo, this.bodyMat, cap), legs: mk(4), arms: mk(4), spine: mk(3), skin: mk(3), shirt: mk(3), pants: mk(3), extra: mk(4), used: 0, cap };
+      const attr = (arr: Float32Array, n: number) => new THREE.InstancedBufferAttribute(arr, n).setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute(LEGS_ATTR, attr(b.legs, 4));
+      geo.setAttribute(ARMS_ATTR, attr(b.arms, 4));
+      geo.setAttribute(SPINE_ATTR, attr(b.spine, 3));
+      geo.setAttribute('aSkinCol', attr(b.skin, 3));
+      geo.setAttribute('aShirtCol', attr(b.shirt, 3));
+      geo.setAttribute('aPantsCol', attr(b.pants, 3));
+      geo.setAttribute('aExtra', attr(b.extra, 4));
+      b.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      b.mesh.customDepthMaterial = this.bodyDepth;
+      b.mesh.frustumCulled = false;
+      b.mesh.castShadow = true;
+      b.mesh.receiveShadow = true;
+      b.mesh.count = 0;
+      this.group.add(b.mesh);
+      this.body = b;
+    }
     for (const id of PARTS) {
       const part = this.kit.part(`chr_${id}`);
       let geo: THREE.BufferGeometry;
@@ -361,6 +412,7 @@ export class CharacterBatch {
     const n = this.list.length;
     if (n > this.cap || this.kitVersion !== this.kit.version || !this.slots.size) this.build(Math.max(64, Math.ceil(n / 64) * 64, this.cap));
     for (const s of this.slots.values()) s.used = 0;
+    if (this.body) this.body.used = 0;
     for (const c of this.list) {
       const limbs = c.seated && (!c.act || c.act === 'idle' || c.act === 'eat') ? null : actLimbs(c.act ?? 'idle', c.t ?? 0, c.swing, c.phase ?? 0);
       const lift = c.seated ? -0.36 : c.bob + (limbs?.bob ?? 0);
@@ -395,6 +447,12 @@ export class CharacterBatch {
       if (c.apron) this.put('apron', 1, 0, c.apron);
       if (c.bag && !c.far) this.put('bag', 1, 0, L.bagColor);
     }
+    if (this.body) {
+      const b = this.body;
+      b.mesh.count = b.used;
+      b.mesh.instanceMatrix.needsUpdate = true;
+      for (const name of [LEGS_ATTR, ARMS_ATTR, SPINE_ATTR, 'aSkinCol', 'aShirtCol', 'aPantsCol', 'aExtra']) (b.mesh.geometry.getAttribute(name) as THREE.InstancedBufferAttribute).needsUpdate = true;
+    }
     for (const s of this.slots.values()) {
       s.mesh.count = s.used;
       s.mesh.instanceMatrix.needsUpdate = true;
@@ -404,5 +462,11 @@ export class CharacterBatch {
 
   dispose(): void {
     for (const s of this.slots.values()) s.mesh.dispose();
+    if (this.body) {
+      this.body.mesh.geometry.dispose();
+      this.body.mesh.dispose();
+    }
+    this.bodyMat.dispose();
+    this.bodyDepth.dispose();
   }
 }
