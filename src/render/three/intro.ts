@@ -146,3 +146,70 @@ export function sampleIntro(plan: IntroPlan, t: number, end: { pos: V3; look: V3
     dof: 1 - smooth(2.4, 3.8, t),
   };
 }
+
+/** Letterbox bars, fade and title card over the canvas while the fly-in plays. */
+export class IntroOverlay {
+  private root: HTMLDivElement | null = null;
+  private top!: HTMLDivElement;
+  private bottom!: HTMLDivElement;
+  private black!: HTMLDivElement;
+  private card!: HTMLDivElement;
+  private sub!: HTMLDivElement;
+  private hint!: HTMLDivElement;
+  private shown = false;
+
+  private ensure(): void {
+    if (this.root || typeof document === 'undefined') return;
+    const el = (cls: string, parent: HTMLElement, text = '') => {
+      const d = document.createElement('div');
+      d.className = cls;
+      if (text) d.textContent = text;
+      parent.appendChild(d);
+      return d;
+    };
+    this.root = el('intro-cine', document.body);
+    this.black = el('intro-black', this.root);
+    this.top = el('intro-bar intro-bar-top', this.root);
+    this.bottom = el('intro-bar intro-bar-bottom', this.root);
+    this.card = el('intro-card', this.root);
+    el('intro-kicker', this.card, 'Cebu City');
+    el('intro-title', this.card, 'Merkado de Colon');
+    el('intro-rule', this.card);
+    this.sub = el('intro-sub', this.card);
+    this.hint = el('intro-hint', this.root, 'Press any key to skip');
+  }
+
+  /** Show frame f (null hides everything); `subtitle` under the title. */
+  update(f: IntroFrame | null, subtitle: string): void {
+    if (!f) {
+      if (this.shown && this.root) {
+        this.root.style.display = 'none';
+        document.body.classList.remove('intro-playing');
+      }
+      this.shown = false;
+      return;
+    }
+    this.ensure();
+    if (!this.root) return;
+    if (!this.shown) {
+      this.root.style.display = '';
+      document.body.classList.add('intro-playing');
+      this.shown = true;
+    }
+    const bar = `${(f.bars * 11).toFixed(2)}vh`;
+    this.top.style.height = bar;
+    this.bottom.style.height = bar;
+    this.black.style.opacity = f.fade.toFixed(3);
+    this.card.style.opacity = f.title.toFixed(3);
+    this.card.style.transform = `translate(-50%, -50%) translateY(${((1 - f.title) * 10).toFixed(1)}px)`;
+    this.card.style.letterSpacing = `${(0.02 + 0.06 * (1 - f.title)).toFixed(3)}em`;
+    if (this.sub.textContent !== subtitle) this.sub.textContent = subtitle;
+    this.hint.style.opacity = (f.bars * (1 - f.fade) * 0.7).toFixed(3);
+  }
+
+  dispose(): void {
+    this.root?.remove();
+    this.root = null;
+    if (typeof document !== 'undefined') document.body.classList.remove('intro-playing');
+  }
+}
