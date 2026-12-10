@@ -353,3 +353,155 @@ describe('physically based sky', () => {
   });
 });
 
+describe('skinned characters', () => {
+  /** chr_body's positions (metres, model space) and skin data, read from the packed kit. */
+  function bodyMesh(): { pos: number[][]; skin: number[][]; tris: number } {
+    const buf = readFileSync(new URL('../../public/models/kit.glb', import.meta.url));
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const len = dv.getUint32(12, true);
+    const j = JSON.parse(new TextDecoder().decode(buf.subarray(20, 20 + len))) as {
+      nodes: { name: string; mesh?: number; children?: number[]; translation?: number[] }[];
+      meshes: { primitives: { attributes: Record<string, number>; indices: number; extras?: { quant?: Record<string, number> } }[] }[];
+      accessors: { bufferView: number; byteOffset?: number; componentType: number; count: number; type: string }[];
+      bufferViews: { byteOffset?: number; byteStride?: number }[];
+    };
+    const bin = 20 + len + 8;
+    const size = { 5126: 4, 5122: 2, 5120: 1, 5121: 1, 5123: 2, 5125: 4 } as Record<number, number>;
+    const read = (ai: number, scale = 1): number[][] => {
+      const a = j.accessors[ai]!;
+      const v = j.bufferViews[a.bufferView]!;
+      const n = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[a.type] as number;
+      const cs = size[a.componentType] as number;
+      const stride = v.byteStride ?? n * cs;
+      const out: number[][] = [];
+      for (let i = 0; i < a.count; i++) {
+        const o = bin + (v.byteOffset ?? 0) + (a.byteOffset ?? 0) + i * stride;
+        const e: number[] = [];
+        for (let k = 0; k < n; k++)
+          e.push((a.componentType === 5126 ? dv.getFloat32(o + 4 * k, true) : a.componentType === 5122 ? dv.getInt16(o + 2 * k, true) : dv.getUint8(o + k)) * scale);
+        out.push(e);
+      }
+      return out;
+    };
+    const root = j.nodes.find((n) => n.name === 'chr_body');
+    expect(root).toBeDefined();
+    const node = j.nodes[root?.children?.[0] ?? -1];
+    const prim = j.meshes[node?.mesh ?? -1]?.primitives[0];
+    expect(prim?.attributes._SKIN).toBeDefined();
+    const t = node?.translation ?? [0, 0, 0];
+    const pos = read(prim!.attributes.POSITION as number, prim!.extras?.quant?.POSITION ?? 1).map((p) => p.map((x, k) => x + (t[k] ?? 0)));
+    return { pos, skin: read(prim!.attributes._SKIN as number), tris: j.accessors[prim!.indices]!.count / 3 };
+  }
+
+  /** The vertex shader's skinning, on the CPU: rotations about X at each joint, and the
+   * chest's lean and twist at the waist carrying the arms. */
+  function skinPoint(p: number[], bone: number, pose: Float32Array): number[] {
+    const rot = (q: number[], a: number, y0: number) => {
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return [q[0]!, y0 + c * (q[1]! - y0) - s * q[2]!, s * (q[1]! - y0) + c * q[2]!];
+    };
+    const rollZ = (q: number[], a: number, y0: number) => {
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return [c * q[0]! - s * (q[1]! - y0), s * q[0]! + c * (q[1]! - y0) + y0, q[2]!];
+    };
+    const chest = (q: number[]) => {
+      const r = rollZ(rot(q, pose[CH.lean]!, SKEL.chestY), chestRoll(pose), SKEL.chestY);
+      const c = Math.cos(pose[CH.twist]!);
+      const s = Math.sin(pose[CH.twist]!);
+      return [c * r[0]! + s * r[2]!, r[1]!, -s * r[0]! + c * r[2]!];
+    };
+    // The instance's root: pelvis roll about the hips, then the sideways shift.
+    const pelvis = (q: number[]) => {
+      const r = rollZ(q, pose[CH.roll]!, SKEL.hipY);
+      return [r[0]! + pose[CH.shift]!, r[1]!, r[2]!];
+    };
+    return pelvis(local());
+    function local(): number[] {
+    if (bone === 0) return p;
+    if (bone === 9) return chest(p);
+    const leg = bone <= 4;
+    const left = leg ? bone <= 2 : bone <= 6;
+    const child = bone % 2 === 0;
+    const a = pose[leg ? (left ? CH.legL : CH.legR) : left ? CH.armL : CH.armR]!;
+    const b = pose[leg ? (left ? CH.kneeL : CH.kneeR) : left ? CH.elbowL : CH.elbowR]!;
+    const [y0, y1] = leg ? [SKEL.hipY, SKEL.kneeY] : [SKEL.shoulderY, SKEL.elbowY];
+    const q = rot(child ? rot(p, b, y1) : p, a, y0);
+    return leg ? q : chest(q);
+    }
+  }
+
+  it('the body is one low-poly mesh with valid bones, regions and weights', () => {
+    const { pos, skin, tris } = bodyMesh();
+    expect(tris).toBeGreaterThan(800);
+    expect(tris).toBeLessThan(3000);
+    const regions = new Set<number>();
+    for (const [a, b, w] of skin) {
+      const region = Math.floor((a! + 0.5) / 16);
+      regions.add(region);
+      expect(a! - 16 * region).toBeGreaterThanOrEqual(0);
+      expect(a! - 16 * region).toBeLessThanOrEqual(9);
+      expect(b).toBeGreaterThanOrEqual(0);
+      expect(b).toBeLessThanOrEqual(9);
+      expect(w).toBeGreaterThanOrEqual(0);
+      expect(w).toBeLessThanOrEqual(1);
+    }
+    expect([...regions].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+    // Standing on the ground, about 1.45 m to the neck.
+    expect(Math.min(...pos.map((p) => p[1]!))).toBeCloseTo(0, 2);
+    expect(Math.max(...pos.map((p) => p[1]!))).toBeGreaterThan(1.4);
+  });
+
+  it('props held with handAt land on the skinned hand, whatever the pose', () => {
+    const { pos, skin } = bodyMesh();
+    const out = new THREE.Vector3();
+    const poses = [
+      poseAt({ t: 0 }),
+      poseAt({ act: 'umbrella', t: 1, gait: 0.3, walk: 1 }),
+      poseAt({ act: 'carry', t: 2, gait: 0.8, walk: 1.2 }),
+      poseAt({ act: 'wave', t: 0.2 }),
+      poseAt({ act: 'eat', t: 0.5 }),
+      poseAt({ t: 3, gait: 0.62, walk: 1.3 }),
+    ];
+    for (const pose of poses)
+      for (const [side, bone] of [[-1, 8], [1, 6]] as const) {
+        // A hand: skin region, its forearm bone.
+        const hand = pos.filter((_, i) => skin[i]![0] === bone).map((p) => skinPoint(p, bone, pose));
+        expect(hand.length).toBeGreaterThan(10);
+        const c = [0, 1, 2].map((k) => hand.reduce((s, p) => s + p[k]!, 0) / hand.length);
+        CharacterBatch.handAt({ x: 0, y: 0, yaw: 0, bob: -(pose[CH.bob] as number) }, side, pose, out);
+        expect(Math.hypot(out.x - c[0]!, out.y - c[1]!, out.z - c[2]!)).toBeLessThan(0.05);
+      }
+  });
+
+  it('joints bend the right way and stay in range', () => {
+    for (const act of ['idle', 'fan', 'chop', 'wave', 'eat', 'carry', 'umbrella', 'dance', 'drum'] as const)
+      for (let t = 0; t < 5; t += 0.13)
+        for (const walk of [0, 0.6, 1, 1.4]) {
+          const p = poseAt({ act, t, phase: 0.5, gait: t * 0.83, walk });
+          // Elbows only fold forward, knees only fold back; the shin never swings past level.
+          for (const e of [p[CH.elbowL]!, p[CH.elbowR]!]) expect(e).toBeLessThanOrEqual(0);
+          for (const [leg, knee] of [[p[CH.legL]!, p[CH.kneeL]!], [p[CH.legR]!, p[CH.kneeR]!]] as const) {
+            expect(knee).toBeGreaterThanOrEqual(0);
+            expect(leg + knee).toBeLessThan(1.4);
+          }
+          expect(Math.abs(p[CH.turn]!)).toBeLessThan(0.6);
+        }
+  });
+
+  it('each look keeps its own height, build and clothing cut', () => {
+    const seen = new Set<string>();
+    for (let v = 0; v < 24; v++) {
+      const b = buildOf(charLook(v));
+      expect(buildOf(charLook(v))).toEqual(b);
+      expect(b.height).toBeGreaterThan(0.93);
+      expect(b.height).toBeLessThan(1.06);
+      expect(b.girth).toBeGreaterThan(0.92);
+      expect(b.girth).toBeLessThan(1.11);
+      seen.add(`${b.longSleeves}${b.longPants}`);
+    }
+    expect(seen.size).toBeGreaterThan(1);
+  });
+});
+
