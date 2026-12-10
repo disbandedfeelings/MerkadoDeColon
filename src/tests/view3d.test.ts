@@ -585,3 +585,54 @@ describe('motion clips', () => {
   });
 });
 
+describe('day-start fly-in', () => {
+  // A market street like the grocery district: 28 x 120 m, 20 m blocks either side.
+  const street = (x: number, z: number) => (x < 0 || z < 0 || x >= 28 || z >= 120 ? 0 : x < 6 || x >= 22 ? 20 : 0);
+  const end = { pos: [13.5, 3.2, 66] as [number, number, number], look: [13.5, 1.9, 60] as [number, number, number], fov: 58 };
+
+  it('stays in the street and above the roofs, and lands on the follow camera', async () => {
+    const { planIntro, sampleIntro, INTRO_LENGTH } = await import('../render/three/intro');
+    for (const pz of [10, 60, 112]) {
+      const plan = planIntro(13.5, pz, 28, 120, street);
+      const e = { ...end, pos: [13.5, 3.2, pz + 6] as [number, number, number], look: [13.5, 1.9, pz] as [number, number, number] };
+      for (let t = 0; t <= INTRO_LENGTH; t += 0.05) {
+        const f = sampleIntro(plan, t, e);
+        expect(f.pos[1]).toBeGreaterThan(street(f.pos[0], f.pos[2]) + 0.3);
+        expect(f.fov).toBeGreaterThan(35);
+        expect(f.fov).toBeLessThan(70);
+        expect(Math.abs(f.roll)).toBeLessThan(0.1);
+      }
+      const last = sampleIntro(plan, INTRO_LENGTH, e);
+      for (let k = 0; k < 3; k++) {
+        expect(last.pos[k]).toBeCloseTo(e.pos[k] as number, 5);
+        expect(last.look[k]).toBeCloseTo(e.look[k] as number, 5);
+      }
+      expect(last.fov).toBeCloseTo(58, 5);
+      expect(last.roll).toBeCloseTo(0, 5);
+      expect(last.bars).toBeLessThan(0.01);
+    }
+  });
+
+  it('opens from black on a low dolly and shows the title mid-way', async () => {
+    const { planIntro, sampleIntro } = await import('../render/three/intro');
+    const plan = planIntro(13.5, 60, 28, 120, street);
+    const f0 = sampleIntro(plan, 0, end);
+    expect(f0.fade).toBe(1);
+    expect(f0.bars).toBe(1);
+    expect(f0.pos[1]).toBeLessThan(2.5);
+    expect(sampleIntro(plan, 5, end).title).toBe(1);
+    expect(sampleIntro(plan, 1, end).title).toBe(0);
+    // Pigeons launch before the title, from a perch in the district.
+    expect(plan.birds.t).toBeLessThan(3.4);
+    expect(plan.birds.at[1]).toBeGreaterThan(2);
+  });
+
+  it('pigeons take off from their perch and fly away along the heading', async () => {
+    const { flightAt } = await import('../render/three/birds');
+    const v = new THREE.Vector3();
+    expect(flightAt(0, 0, 1, 0, 0, v).length()).toBeCloseTo(0, 6);
+    flightAt(6, 0, 1, 0, 0, v, 1, 1.6);
+    expect(v.z).toBeGreaterThan(30);
+    expect(v.y).toBeGreaterThan(5);
+  });
+});
