@@ -7,6 +7,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { BokehPass } from 'three/examples/jsm/postprocessing/BokehPass.js';
+import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { RARITY } from '../../data/customers';
@@ -272,18 +273,27 @@ export class Renderer3D implements WorldRenderer {
     this.composer.addPass(new OutputPass());
 
     this.scene.add(this.hemi, this.skyDome.mesh);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    const sc = this.sun.shadow.camera;
-    sc.left = -22;
-    sc.right = 22;
-    sc.top = 22;
-    sc.bottom = -22;
-    sc.near = 1;
-    sc.far = 120;
-    this.sun.shadow.bias = -0.0006;
-    this.sun.shadow.normalBias = 0.03;
-    this.scene.add(this.sun, this.sun.target);
+    // Sun and moon shadows: three cascades split along the view (sharp near the camera,
+    // still there 110 m down the street). Each cascade is its own directional light, so
+    // every lit material is set up for CSM (see csmMaterials), or it would get the sun three
+    // times over. `this.sun` only holds the colour and intensity the cascades copy.
+    this.csm = new CSM({
+      camera: this.camera,
+      parent: this.scene,
+      cascades: 3,
+      maxFar: 110,
+      mode: 'practical',
+      shadowMapSize: 2048,
+      shadowBias: -0.0004,
+      lightDirection: new THREE.Vector3(-1, -1, -1).normalize(),
+      lightIntensity: 2,
+      lightNear: 1,
+      lightFar: 400,
+      lightMargin: 80,
+    });
+    this.csm.fade = true;
+    this.csm.updateFrustums();
+    for (const l of this.csm.lights) l.shadow.normalBias = 0.03;
     for (let i = 0; i < MAX_POINT_LIGHTS; i++) {
       const p = new THREE.PointLight('#FFC66B', 0, 8, 1.4);
       this.points.push(p);
@@ -384,6 +394,37 @@ export class Renderer3D implements WorldRenderer {
     this.cam3.intro = 0;
   }
 
+  private csm: CSM;
+  /** Lit materials already set up for the shadow cascades. */
+  private csmMats = new WeakSet<THREE.Material>();
+  private csmView = '';
+
+  /** Set up every lit material in the scene for the cascades (cheap after the first pass:
+   * one WeakSet lookup per material). Each material's own shader patches (PBR, wind,
+   * street) keep running; CSM's hook runs after them. */
+  private csmMaterials(): void {
+    const setup = (m: THREE.Material) => {
+      if (this.csmMats.has(m)) return;
+      this.csmMats.add(m);
+      const lit = m as THREE.Material & { isMeshStandardMaterial?: boolean; isMeshLambertMaterial?: boolean; isMeshPhongMaterial?: boolean; isMeshToonMaterial?: boolean };
+      if (!(lit.isMeshStandardMaterial || lit.isMeshLambertMaterial || lit.isMeshPhongMaterial || lit.isMeshToonMaterial)) return;
+      const own = m.onBeforeCompile;
+      this.csm.setupMaterial(m);
+      const csmHook = m.onBeforeCompile;
+      m.onBeforeCompile = (sh, r) => {
+        own.call(m, sh, r);
+        csmHook.call(m, sh, r);
+      };
+      m.needsUpdate = true;
+    };
+    this.scene.traverse((o) => {
+      const mat = (o as THREE.Mesh).material;
+      if (!mat) return;
+      if (Array.isArray(mat)) mat.forEach(setup);
+      else setup(mat);
+    });
+  }
+
   private setQuality(q: number): void {
     this.quality = q;
     const pr = q <= 1 && this.preset !== 'auto' ? 1 : q === 0 ? 1 : Math.min(this.dpr, 1.5);
@@ -480,6 +521,7 @@ export class Renderer3D implements WorldRenderer {
     this.roomEnv?.dispose();
     this.embers.geometry.dispose();
     this.composer.dispose();
+    this.csm.dispose();
     this.gl.dispose();
   }
 
@@ -617,8 +659,11 @@ export class Renderer3D implements WorldRenderer {
     this.sun.intensity = indoor ? 1.3 : (2.4 - 1.95 * n) * (1 - 0.65 * rain);
     // The shadows come from the sun's real place in the sky (the moon after dark).
     const ld = this.skyDome.light;
-    this.sun.position.set(px + ld.x * 40, Math.max(2, ld.y * 40), py + ld.z * 40);
-    this.sun.target.position.set(px, 0, py);
+    this.csm.lightDirection.set(-ld.x, -Math.max(0.05, ld.y), -ld.z).normalize();
+    for (const l of this.csm.lights) {
+      l.color.copy(this.sun.color);
+      l.intensity = this.sun.intensity;
+    }
     const lit = sim.settings.lighting ? lightsOn : 0;
     // "Lighting" off in Settings also drops shadows and bloom, for slow machines.
     const shadows = sim.settings.lighting && this.quality >= 1;
@@ -803,6 +848,16 @@ export class Renderer3D implements WorldRenderer {
       (u.maxblur as THREE.IUniform<number>).value = 0.003 + 0.012 * this.photoBlur;
     }
     this.bloom.enabled = sim.settings.lighting;
+    // Shadow cascades follow the camera; re-split them when the lens changes (resize, photo
+    // zoom), and set up any lit material that joined the scene since last frame.
+    this.camera.updateMatrixWorld();
+    const view = `${this.camera.fov}|${this.camera.aspect}|${this.camera.near}`;
+    if (view !== this.csmView) {
+      this.csmView = view;
+      this.csm.updateFrustums();
+    }
+    this.csmMaterials();
+    this.csm.update();
     if ((this.quality >= 3 && sim.settings.lighting) || this.photoOn) this.composer.render(frameDt);
     else this.gl.render(this.scene, this.camera);
     if (this.photoOn) {
