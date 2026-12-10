@@ -199,6 +199,39 @@ varying float vRough;`;
   return mat;
 }
 
+/** Per-character variety derived from its look: build and clothing cut. */
+interface Build {
+  height: number;
+  girth: number;
+  longSleeves: number;
+  longPants: number;
+  /** Shoe colour code for the shader: 0..1 grey level, or 1.5 + k for blue tsinelas. */
+  shoe: number;
+}
+const SHOES = [0.06, 0.06, 0.18, 0.75, 1.5 + 1.6];
+const builds = new WeakMap<Look, Build>();
+function strHash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+/** Height, build and clothing cut for a look (deterministic, so a character keeps them). */
+export function buildOf(look: Look): Build {
+  let b = builds.get(look);
+  if (!b) {
+    const h = strHash(`${look.skin}|${look.shirt}|${look.pants}|${look.hair}|${look.style}|${look.hat}`);
+    b = {
+      height: 0.94 + ((h % 1000) / 1000) * 0.11,
+      girth: 0.93 + (((h >>> 10) % 1000) / 1000) * 0.17,
+      longSleeves: (h >>> 20) % 10 < 3 ? 1 : 0,
+      longPants: (h >>> 24) % 4 === 0 ? 0 : 1,
+      shoe: SHOES[(h >>> 27) % SHOES.length] as number,
+    };
+    builds.set(look, b);
+  }
+  return b;
+}
+
 type PartId = 'head' | 'blink' | 'hair_0' | 'hair_1' | 'hair_2' | 'hat_fedora' | 'hat_cap' | 'hat_salakot' | 'hat_bandana' | 'torso' | 'apron' | 'bag' | 'sleeve' | 'hand' | 'leg';
 
 const PARTS: PartId[] = ['head', 'blink', 'hair_0', 'hair_1', 'hair_2', 'hat_fedora', 'hat_cap', 'hat_salakot', 'hat_bandana', 'torso', 'apron', 'bag', 'sleeve', 'hand', 'leg'];
