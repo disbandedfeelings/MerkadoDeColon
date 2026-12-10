@@ -90,9 +90,19 @@ const BAG_COLORS = ['#E8E2D0', '#8E5A3A', '#3D6E8F', '#C8553D', '#2E2E2E'];
 // Wide-brim hats are common along the market at dusk.
 const HAT_ROLL: HatKind[] = ['none', 'none', 'none', 'none', 'none', 'fedora', 'fedora', 'fedora', 'cap', 'cap', 'salakot', 'bandana'];
 
-/** Outfit of character variant v (0..23 in the sim; any integer works). */
-export function charLook(v: number): Look {
+const looks = new Map<number, Readonly<Look>>();
+/** Outfit of character variant v, shared (and frozen) so per-look caches can key on it. */
+export function charLook(v: number): Readonly<Look> {
   const vv = Math.abs(Math.floor(v));
+  let look = looks.get(vv);
+  if (!look) {
+    look = Object.freeze(makeLook(vv));
+    looks.set(vv, look);
+  }
+  return look;
+}
+
+function makeLook(vv: number): Look {
   const o = OUTFITS[vv % OUTFITS.length] ?? OUTFITS[0]!;
   const h = hashInt(vv, 5);
   return {
