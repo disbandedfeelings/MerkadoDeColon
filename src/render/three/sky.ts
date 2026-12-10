@@ -1,7 +1,111 @@
 // Sky dome: a gradient with drifting procedural clouds whose colours follow the clock
 // (blue afternoon -> golden dusk -> deep night with a city glow at the horizon), plus
 // the matching distance haze. The dome follows the camera and ignores fog.
+// By day the gradient is replaced by physically based single scattering (Rayleigh air +
+// Mie haze, ray-marched per pixel) from the sun's real direction; the palette takes over
+// again as night falls or rain sets in. The same model runs on the CPU (atmosphere()) for
+// the haze colour and the colour of the sun disc.
 import * as THREE from 'three';
+
+// ---------------------------------------------------------------- atmosphere (CPU port)
+
+const R_EARTH = 6360e3;
+const R_ATMO = 6420e3;
+/** Rayleigh scattering at sea level (1/m) for red, green, blue. */
+const BETA_R = [5.5e-6, 13.0e-6, 22.4e-6] as const;
+/** Mie (haze) scattering at sea level; Cebu air is humid, so a little more than clear air. */
+const BETA_M = 24e-6;
+const H_R = 7994;
+const H_M = 1200;
+const MIE_G = 0.76;
+/** Sun irradiance scale: brings the result into the game's exposure range. */
+export const SKY_SUN = 20;
+const VIEW_STEPS = 12;
+const LIGHT_STEPS = 4;
+
+/** Far hit distance of a ray from height `y` (m above the Earth's centre) inside a sphere. */
+function exitDistance(py: number, dx: number, dy: number, dz: number, px: number, pz: number, r: number): number {
+  const b = px * dx + py * dy + pz * dz;
+  const c = px * px + py * py + pz * pz - r * r;
+  const h = b * b - c;
+  return h < 0 ? -1 : -b + Math.sqrt(h);
+}
+
+/** Sky radiance seen along `dir` with the sun towards `sun` (both unit, y up). Mirrors the
+ * GLSL atmosphere() below. Exported for tests and for the haze colour. */
+export function atmosphere(dir: THREE.Vector3, sun: THREE.Vector3, out = new THREE.Color()): THREE.Color {
+  const dy = Math.max(0.01, dir.y);
+  const dl = Math.hypot(dir.x, dy, dir.z);
+  const dx = dir.x / dl;
+  const dz = dir.z / dl;
+  const dyn = dy / dl;
+  const oy = R_EARTH + 2;
+  const tMax = exitDistance(oy, dx, dyn, dz, 0, 0, R_ATMO);
+  const seg = tMax / VIEW_STEPS;
+  const mu = dx * sun.x + dyn * sun.y + dz * sun.z;
+  const phR = (3 / (16 * Math.PI)) * (1 + mu * mu);
+  const g2 = MIE_G * MIE_G;
+  const phM = ((3 / (8 * Math.PI)) * ((1 - g2) * (1 + mu * mu))) / ((2 + g2) * Math.pow(1 + g2 - 2 * MIE_G * mu, 1.5));
+  let odR = 0;
+  let odM = 0;
+  const sumR = [0, 0, 0];
+  const sumM = [0, 0, 0];
+  for (let i = 0; i < VIEW_STEPS; i++) {
+    const t = seg * (i + 0.5);
+    const px = dx * t;
+    const py = oy + dyn * t;
+    const pz = dz * t;
+    const hh = Math.hypot(px, py, pz) - R_EARTH;
+    const dR = Math.exp(-hh / H_R) * seg;
+    const dM = Math.exp(-hh / H_M) * seg;
+    odR += dR;
+    odM += dM;
+    const tl = exitDistance(py, sun.x, sun.y, sun.z, px, pz, R_ATMO);
+    const sl = tl / LIGHT_STEPS;
+    let lR = 0;
+    let lM = 0;
+    let lit = true;
+    for (let j = 0; j < LIGHT_STEPS; j++) {
+      const tt = sl * (j + 0.5);
+      const hl = Math.hypot(px + sun.x * tt, py + sun.y * tt, pz + sun.z * tt) - R_EARTH;
+      if (hl < 0) {
+        lit = false;
+        break;
+      }
+      lR += Math.exp(-hl / H_R) * sl;
+      lM += Math.exp(-hl / H_M) * sl;
+    }
+    if (!lit) continue;
+    for (let c = 0; c < 3; c++) {
+      const att = Math.exp(-((BETA_R[c] as number) * (odR + lR) + BETA_M * 1.1 * (odM + lM)));
+      sumR[c] = (sumR[c] as number) + att * dR;
+      sumM[c] = (sumM[c] as number) + att * dM;
+    }
+  }
+  return out.setRGB(
+    SKY_SUN * ((sumR[0] as number) * BETA_R[0] * phR + (sumM[0] as number) * BETA_M * phM),
+    SKY_SUN * ((sumR[1] as number) * BETA_R[1] * phR + (sumM[1] as number) * BETA_M * phM),
+    SKY_SUN * ((sumR[2] as number) * BETA_R[2] * phR + (sumM[2] as number) * BETA_M * phM),
+  );
+}
+
+/** How much sunlight gets through the air to the street (per channel, 0..1). */
+export function sunTransmittance(sun: THREE.Vector3, out = new THREE.Color()): THREE.Color {
+  const sy = Math.max(0.005, sun.y);
+  const tl = exitDistance(R_EARTH + 2, sun.x, sy, sun.z, 0, 0, R_ATMO);
+  const steps = 16;
+  const sl = tl / steps;
+  let oR = 0;
+  let oM = 0;
+  for (let j = 0; j < steps; j++) {
+    const tt = sl * (j + 0.5);
+    const hl = Math.hypot(sun.x * tt, R_EARTH + 2 + sy * tt, sun.z * tt) - R_EARTH;
+    oR += Math.exp(-hl / H_R) * sl;
+    oM += Math.exp(-hl / H_M) * sl;
+  }
+  const t = (c: number) => Math.exp(-((BETA_R[c] as number) * oR + BETA_M * 1.1 * oM));
+  return out.setRGB(t(0), t(1), t(2));
+}
 
 const DAY = { top: '#4E86CC', horizon: '#C9DDF0', cloud: '#FFFFFF', shade: '#AFC0D6' };
 const DUSK = { top: '#34407A', horizon: '#F0A46A', cloud: '#FFC09A', shade: '#6E5C86' };
