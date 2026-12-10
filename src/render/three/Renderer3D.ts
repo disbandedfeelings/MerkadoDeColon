@@ -256,6 +256,8 @@ export class Renderer3D implements WorldRenderer {
     this.gtao.updateGtaoMaterial({ radius: 0.7, distanceExponent: 1.6, thickness: 1.5, scale: 1.15, samples: 12 });
     this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
     this.gtao.blendIntensity = 0.9;
+    // Ambient occlusion and depth of field see characters in their pose, not the bind pose.
+    patchSkinning(this.gtao.normalMaterial);
     // Smoke and steam leave their coverage in the frame's alpha (smoke.ts); fade the AO by
     // it, so what's behind a plume doesn't show through as darkened outlines.
     {
@@ -273,6 +275,7 @@ export class Renderer3D implements WorldRenderer {
     this.composer.addPass(this.gtao);
     // Depth of field, photo mode only.
     this.bokeh = new BokehPass(this.scene, this.camera, { focus: 10, aperture: 0.002, maxblur: 0.01 });
+    patchSkinning((this.bokeh as unknown as { _materialDepth: THREE.MeshDepthMaterial })._materialDepth);
     this.bokeh.enabled = false;
     this.composer.addPass(this.bokeh);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(800, 600), 0.6, 0.55, 0.82);
