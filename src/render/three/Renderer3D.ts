@@ -621,9 +621,12 @@ export class Renderer3D implements WorldRenderer {
     // Wet street: darker, and half see-through to the mirrored lights under it.
     const wet = indoor ? 0 : this.wet;
     built.ground.color.setScalar(1 - 0.32 * wet);
-    built.ground.opacity = 1 - 0.3 * wet;
-    // Water on the street turns it glossy: it mirrors the sky and catches the light pools.
-    built.ground.roughness = 0.92 - 0.72 * wet;
+    // Water on the street turns it glossy and fills puddles, which go see-through to the
+    // mirrored signs and bulbs under the street (see groundDetail.ts).
+    built.ground.opacity = 1 - 0.12 * wet;
+    built.groundFx.uWet.value = wet;
+    built.groundFx.uRain.value = rain;
+    built.groundFx.uTime.value = this.time;
     built.mirror.visible = wet > 0.02;
     const glassK = 1 + 0.35 * lit * n;
     built.farFacade.emissiveIntensity = Math.min(1, lit * (0.35 + 0.65 * n)) * 0.9;
