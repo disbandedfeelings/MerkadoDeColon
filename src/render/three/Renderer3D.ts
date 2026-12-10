@@ -23,7 +23,9 @@ import type { Ghost, WorldRenderer } from '../types';
 import { GRILL_CATEGORIES } from '../soundscape';
 import { Built, buildDistrict } from './build';
 import { ThirdPersonCamera, cameraRelative } from './camera3p';
-import { type Act, CharacterBatch, blinking, vendorAct } from './chars';
+import { type Act, type CharDraw, CharacterBatch, blinking, patchSkinning, vendorAct } from './chars';
+import { MAX_STEPS, STEP } from '../../engine/loop';
+import { CH, strideFor } from './clips';
 import { COOK_TOP, FoodBatch, cookTint, dishModelKey } from './food3d';
 import { Fireworks } from './fireworks';
 import { PhotoCamera, focusDistance, photoFileName, savePng } from './photo';
@@ -76,7 +78,12 @@ interface Popup {
 /** Per-character animation state carried between frames. */
 interface Anim {
   yaw: number;
-  swing: number;
+  /** Gait cycle position (cycles), stride weight, smoothed speed (m/s), last position. */
+  gait: number;
+  walk: number;
+  speed: number;
+  lx: number;
+  ly: number;
   seen: boolean;
 }
 
@@ -1000,19 +1007,36 @@ export class Renderer3D implements WorldRenderer {
 
   // ------------------------------------------------------------ characters
 
-  /** Facing and walk swing for character `id`, eased between frames. */
-  private pose(id: string, dir: number, phase: number, moving: boolean, dt: number, vx = 0, vy = 0, k = 1): { yaw: number; swing: number; bob: number } {
+  /** Facing and gait for character `id` drawn at (x, y), eased between frames. The gait
+   * advances by the distance actually covered, one cycle per two steps, so feet plant
+   * instead of sliding; `k` > 1 hurries (longer, quicker strides in the rain). */
+  private pose(id: string, dir: number, x: number, y: number, moving: boolean, dt: number, vx = 0, vy = 0, k = 1): { yaw: number; gait: number; walk: number } {
     let a = this.anims.get(id);
     if (!a) {
-      a = { yaw: DIR_YAW[dir] ?? 0, swing: 0, seen: true };
+      a = { yaw: DIR_YAW[dir] ?? 0, gait: Math.random(), walk: 0, speed: 0, lx: x, ly: y, seen: true };
       this.anims.set(id, a);
     }
     a.seen = true;
     const target = moving && Math.hypot(vx, vy) > 1e-4 ? Math.atan2(vx, vy) : (DIR_YAW[dir] ?? 0);
     a.yaw = lerpAngle(a.yaw, target, Math.min(1, dt * 12 || 1));
-    const want = moving ? Math.sin(phase) * 0.6 * k : 0;
-    a.swing += (want - a.swing) * Math.min(1, dt * 14 || 1);
-    return { yaw: a.yaw, swing: a.swing, bob: moving ? Math.abs(Math.sin(phase)) * 0.05 : 0 };
+    // Distance covered since last frame (a jump, like sitting down, doesn't count).
+    let d = Math.hypot(x - a.lx, y - a.ly);
+    if (d > 0.6) d = 0;
+    a.lx = x;
+    a.ly = y;
+    // The sim runs at most MAX_STEPS ticks per frame, so on a slow frame time covered is
+    // capped too; measure speed against that.
+    const simDt = Math.min(dt, MAX_STEPS * STEP);
+    if (simDt > 0) a.speed += (d / simDt - a.speed) * Math.min(1, simDt * 6);
+    // Walking only while actually getting somewhere (someone blocked stands instead of
+    // freezing mid-stride).
+    const walking = moving && a.speed > 0.08;
+    const want = walking ? Math.min(1.4, strideFor(a.speed) * k) : 0;
+    a.walk += (want - a.walk) * Math.min(1, dt * 7 || 1);
+    if (a.walk < 0.01 && !walking) a.walk = 0;
+    // Step length grows with the stride weight (0.6 m at a normal walk).
+    a.gait = (a.gait + d / (2 * 0.6 * Math.max(0.5, a.walk))) % 1;
+    return { yaw: a.yaw, gait: a.gait, walk: a.walk };
   }
 
   /** Sinulog parade down the main aisle on festival nights: dancers, drummers and flag
