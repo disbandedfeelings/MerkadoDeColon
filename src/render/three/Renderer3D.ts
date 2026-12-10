@@ -176,7 +176,7 @@ export class Renderer3D implements WorldRenderer {
   private foods: FoodBatch;
   private smoke = new PuffLayer(420, false);
   private steam = new PuffLayer(260, true, 6, true);
-  private playerDraw = { x: 0, y: 0, yaw: 0, bob: 0 };
+  private playerDraw: CharDraw | null = null;
   private tm = new THREE.Matrix4();
   private tm2 = new THREE.Matrix4();
   private tv = new THREE.Vector3();
@@ -627,7 +627,7 @@ export class Renderer3D implements WorldRenderer {
     const st = sim.settings;
     this.cam3.lookSpeed = st.lookSpeed ?? 1;
     this.cam3.invertY = !!st.invertY;
-    this.cam3.bob = st.headBob && !this.cam3.overhead ? this.playerDraw.bob * 1.5 : 0;
+    this.cam3.bob = st.headBob && !this.cam3.overhead && this.playerDraw ? (this.chars.poseOf(this.playerDraw)[CH.bob] as number) * 2 : 0;
     // Once per page load, the first street frame opens with a fly-in over the roofs.
     if (!introPlayed && this.kit.ready && !this.photoOn) {
       introPlayed = true;
@@ -767,13 +767,13 @@ export class Renderer3D implements WorldRenderer {
     for (const p of sim.ambient.peds) {
       const x = p.prev.x + (p.pos.x - p.prev.x) * alpha;
       const y = p.prev.y + (p.pos.y - p.prev.y) * alpha;
-      const a = this.pose(`p${p.id}`, p.dir, p.walkPhase, p.pause <= 0, frameDt, p.pos.x - p.prev.x, p.pos.y - p.prev.y, 1 + 0.4 * rain);
+      const a = this.pose(`p${p.id}`, p.dir, x, y, p.pause <= 0, frameDt, p.pos.x - p.prev.x, p.pos.y - p.prev.y, 1 + 0.25 * rain);
       const far = Math.abs(x - cam.x) + Math.abs(y - cam.z) > CHAR_LOD;
       const umbrella = hashInt(p.id, 77) % 10 < umbrellaShare;
       const c = { x, y, yaw: a.yaw, swing: a.swing, bob: a.bob, seated: false, look: charLook(p.variant), bag: p.bag, blink: blinking(t, p.id), far, act: (umbrella ? 'umbrella' : 'idle') as Act, t };
       this.chars.add(c);
       if (umbrella) {
-        const hand = CharacterBatch.handAt(c, -1, -1.25, this.tv);
+        const hand = this.chars.hand(c, -1, this.tv);
         this.tm.makeRotationY(a.yaw).setPosition(hand.x, hand.y, hand.z);
         this.foods.add('umbrella', this.tm, this.tc.set(UMBRELLAS[hashInt(p.id, 78) % UMBRELLAS.length] as string));
       }
@@ -1055,10 +1055,11 @@ export class Renderer3D implements WorldRenderer {
       const role = row === 0 ? 'flag' : row % 3 === 1 ? 'drum' : 'dance';
       const base = charLook(i * 13 + 3);
       const look: Look = { ...base, shirt: PARADE_SHIRTS[i % PARADE_SHIRTS.length] as string, hat: 'bandana', hatColor: '#FFD23D' };
-      const c = { x, y, yaw: Math.PI, swing: Math.sin(t * 6 + i) * 0.35, bob: 0, seated: false, look, act: (role === 'flag' ? 'umbrella' : role) as Act, t, phase: i * 0.37, blink: blinking(t, 9000 + i) };
+      // The columns march: the gait follows the distance the parade has moved.
+      const c: CharDraw = { x, y, yaw: Math.PI, gait: (((head + row * 1.6) / 1.1) % 1) + i * 0.5, walk: 0.9, bob: 0, seated: false, look, act: (role === 'flag' ? 'umbrella' : role) as Act, t, phase: i * 0.37, blink: blinking(t, 9000 + i) };
       this.chars.add(c);
       if (role === 'flag') {
-        const hand = CharacterBatch.handAt(c, -1, -1.25, this.tv);
+        const hand = this.chars.hand(c, -1, this.tv);
         this.tm.makeRotationY(Math.PI + Math.sin(t * 2 + i) * 0.15).setPosition(hand.x, hand.y, hand.z);
         this.foods.add('flag_sinulog', this.tm);
       } else if (role === 'drum') {
@@ -1083,10 +1084,11 @@ export class Renderer3D implements WorldRenderer {
       hatColor: hatColor ?? '#FFFFFF',
       bagColor: '#E8E2D0',
     };
-    const a = this.pose('player', p.dir, p.walkPhase, p.moving, dt, p.pos.x - p.prev.x, p.pos.y - p.prev.y);
+    const a = this.pose('player', p.dir, px, py, p.moving, dt, p.pos.x - p.prev.x, p.pos.y - p.prev.y);
     const carrying = p.carrying.length > 0 && this.kit.ready;
-    this.chars.add({ x: px, y: py, yaw: a.yaw, swing: a.swing, bob: a.bob, seated: false, look, apron: APRON_COLORS[apron], act: carrying ? 'carry' : 'idle', t: this.time, blink: blinking(this.time, 1) });
-    this.playerDraw = { x: px, y: py, yaw: a.yaw, bob: a.bob };
+    const c: CharDraw = { id: 'player', x: px, y: py, yaw: a.yaw, gait: a.gait, walk: a.walk, bob: 0, seated: false, look, apron: APRON_COLORS[apron], act: carrying ? 'carry' : 'idle', t: this.time, blink: blinking(this.time, 1) };
+    this.chars.add(c);
+    this.playerDraw = c;
   }
 
   private custPos(c: Customer, alpha: number): Vec2 {
@@ -1108,9 +1110,9 @@ export class Renderer3D implements WorldRenderer {
       const moving = !seated && c.state !== 'ordering' && (c.state !== 'queueing' || Math.hypot(c.pos.x - c.prev.x, c.pos.y - c.prev.y) > 0.001);
       const seat = seated ? sim.seatById(c.seatId) : undefined;
       // Seated customers face their table.
-      const a = this.pose(`c${c.id}`, seat ? seat.face : c.dir, c.walkPhase, moving, dt, c.pos.x - c.prev.x, c.pos.y - c.prev.y);
+      const a = this.pose(`c${c.id}`, seat ? seat.face : c.dir, x, y, moving, dt, c.pos.x - c.prev.x, c.pos.y - c.prev.y);
       const eating = c.state === 'eating';
-      this.chars.add({ x, y, yaw: a.yaw, swing: a.swing, bob: a.bob, seated, look: charLook(c.variant), act: eating ? 'eat' : 'idle', t: this.time, phase: (hashInt(c.id) % 100) / 50, blink: blinking(this.time, 9000 + c.id) });
+      this.chars.add({ id: `c${c.id}`, x, y, yaw: a.yaw, gait: a.gait, walk: a.walk, bob: 0, seated, look: charLook(c.variant), act: eating ? 'eat' : 'idle', t: this.time, phase: (hashInt(c.id) % 100) / 50, blink: blinking(this.time, 9000 + c.id) });
       if (c.rarity === 'legendary') this.sprites.use(this.haloMat, x, 1.0, y, 2.2);
       if (eating) {
         const dx = seat ? ([0, -1, 0, 1][seat.face] ?? 0) : 0;
@@ -1213,12 +1215,13 @@ export class Renderer3D implements WorldRenderer {
     const sim = this.sim;
     const n = sim.player.carrying.length;
     const pd = this.playerDraw;
+    if (!pd) return;
     sim.player.carrying.forEach((id, i) => {
       const t = sim.ticketById(id);
       if (!t) return;
       // In 3D the plates ride on your hands: one held in both, or one per hand.
       if (this.kit.ready) {
-        const hand = n === 2 ? CharacterBatch.handAt(pd, i === 0 ? -1 : 1, -1.1, this.tv) : CharacterBatch.handAt(pd, -1, -1.1, this.tv).add(CharacterBatch.handAt(pd, 1, -1.1, this.tv2)).multiplyScalar(0.5);
+        const hand = n === 2 ? this.chars.hand(pd, i === 0 ? -1 : 1, this.tv) : this.chars.hand(pd, -1, this.tv).add(this.chars.hand(pd, 1, this.tv2)).multiplyScalar(0.5);
         this.tm.makeRotationY(pd.yaw).setPosition(hand.x, hand.y + 0.03, hand.z).multiply(this.tm2.makeScale(1.25, 1.25, 1.25));
         if (this.foods.add(dishModelKey(t.dishId), this.tm)) return;
       }
