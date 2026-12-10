@@ -7,6 +7,34 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { PBR_ATTR, adoptPbr, makePbr } from './pbr';
 import { SWAY_ATTR, hasSway, makeSway } from './wind';
 
+/** The kit is stored quantized (tools/blender/pack-glb.mjs): small integers instead of
+ * floats. Turn every attribute back into plain floats, applying the per-primitive scales the
+ * packer left in userData.quant, so merging, instancing and the shaders see what they did
+ * before. Exported for tests. */
+export function dequantize(g: THREE.BufferGeometry): void {
+  const quant = (g.userData.quant ?? {}) as Record<string, number>;
+  const scaleFor: Record<string, number | undefined> = { position: quant.POSITION, uv: quant.TEXCOORD_0 };
+  for (const name of Object.keys(g.attributes)) {
+    const a = g.getAttribute(name) as THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+    const plain = a.array instanceof Float32Array && !(a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute;
+    const s = scaleFor[name] ?? 1;
+    if (plain && s === 1) continue;
+    const n = a.itemSize;
+    const out = new Float32Array(a.count * n);
+    for (let i = 0; i < a.count; i++) {
+      // getX..getW undo the normalisation of normalized integer attributes.
+      out[i * n] = a.getX(i) * s;
+      if (n > 1) out[i * n + 1] = a.getY(i) * s;
+      if (n > 2) out[i * n + 2] = a.getZ(i) * s;
+      if (n > 3) out[i * n + 3] = a.getW(i) * s;
+    }
+    g.setAttribute(name, new THREE.BufferAttribute(out, n));
+  }
+  delete g.userData.quant;
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
+}
+
 /** Vertex attributes kept when kit meshes are merged or instanced. */
 const KEEP = new Set(['position', 'normal', 'color', 'uv', PBR_ATTR]);
 
@@ -36,6 +64,7 @@ export class Kit {
           const m = o as THREE.Mesh;
           if (!m.isMesh) return;
           const glow = m.name.endsWith('|glow');
+          dequantize(m.geometry);
           adoptPbr(m.geometry);
           const sway = hasSway(m.geometry);
           if (!sway && m.geometry.getAttribute(SWAY_ATTR)) m.geometry.deleteAttribute(SWAY_ATTR);
