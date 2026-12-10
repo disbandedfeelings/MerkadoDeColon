@@ -11,6 +11,7 @@ import type { Kit } from './kit';
 import { hashInt, shopName, stallName } from './names3d';
 import { type GroundFx, patchGround, tileLayerMap } from './groundDetail';
 import { PBR_ATTR } from './pbr';
+import { patchInteriorWindows } from './windows';
 import { SWAY_ATTR, makeSway } from './wind';
 import { EMOJI, FONT, SignAtlas, canvasTex, glowTexture, textPlane } from './tex';
 
@@ -731,7 +732,8 @@ export function buildDistrict(d: District, kit: Kit, opts: BuildOpts = {}): Buil
   group.add(outer);
 
   // ---- Buildings: instanced Blender facade modules.
-  const glassLit = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+  // Lit panes look into a fake room behind them (windows.ts).
+  const glassLit = patchInteriorWindows(new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }));
   // Unlit panes mirror the sky and the street (environment map).
   const glassDark = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.06, metalness: 0.2 });
   disposables.push(glassLit, glassDark);
