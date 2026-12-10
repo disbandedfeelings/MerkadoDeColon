@@ -435,6 +435,16 @@ export class Renderer3D implements WorldRenderer {
     this.smoke.budget = Math.floor(420 * share);
     this.steam.budget = Math.floor(260 * share);
     this.fireworks.sparks.budget = Math.floor(2400 * Math.max(0.5, share));
+    // Shadow cascades: 2048 texels each on the top tier, 1024 below.
+    const size = q >= 3 ? 2048 : 1024;
+    if (this.csm.shadowMapSize !== size) {
+      this.csm.shadowMapSize = size;
+      for (const l of this.csm.lights) {
+        l.shadow.mapSize.set(size, size);
+        l.shadow.map?.dispose();
+        l.shadow.map = null;
+      }
+    }
   }
 
   /** Apply the Settings graphics preset when it changes. */
