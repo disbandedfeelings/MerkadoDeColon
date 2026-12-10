@@ -2,6 +2,7 @@
 // building or wall stands between it and the player, and eases to a high overhead view
 // for stall customizing (so clicking tiles stays easy) or when toggled with V.
 import * as THREE from 'three';
+import { INTRO_LENGTH, type IntroFrame, type IntroPlan, planIntro, sampleIntro } from './intro';
 
 /** WASD/joystick input (x right, y down = backwards) -> map movement for a camera
  * looking along `yaw` (0 = north / -y, PI/2 = east / +x). Length is preserved. */
@@ -22,7 +23,7 @@ const EYE = 1.55;
 /** Follow lag (s): the camera trails the player a little instead of being nailed on. */
 export const FOLLOW_TAU = 0.15;
 /** Day-start fly-through length (s). */
-export const INTRO_SECONDS = 6;
+export const INTRO_SECONDS = INTRO_LENGTH;
 
 /** Fraction of the way a lagging follower closes on its target in dt (frame-rate independent). */
 export function followK(dt: number, tau = FOLLOW_TAU): number {
@@ -53,6 +54,12 @@ export class ThirdPersonCamera {
   bob = 0;
   /** Seconds left of the day-start fly-through (0 = none). */
   intro = 0;
+  /** Normal field of view (degrees), which the fly-through settles into. */
+  fov = 58;
+  /** This frame of the fly-through (lens, bars, title...), or null. */
+  introFrame: IntroFrame | null = null;
+  private introPlan: IntroPlan | null = null;
+  private followLook = new THREE.Vector3();
   private shown = STREET.dist;
   private target = new THREE.Vector3();
 
@@ -112,30 +119,46 @@ export class ThirdPersonCamera {
     this.shown = free < this.shown ? free : this.shown + (free - this.shown) * Math.min(1, dt * 3 || 1);
     cam.position.set(this.target.x + back.x * this.shown + shakeX, this.target.y + back.y * this.shown + shakeY, this.target.z + back.z * this.shown);
     // Look a little above the head so the player sits in the lower part of the frame.
-    cam.lookAt(this.target.x + shakeX, this.target.y + 0.35 * (1 - b) - 1.2 * b, this.target.z);
-    if (this.intro > 0) this.flyIn(cam, yaw, dt);
+    this.followLook.set(this.target.x + shakeX, this.target.y + 0.35 * (1 - b) - 1.2 * b, this.target.z);
+    cam.lookAt(this.followLook);
+    if (this.intro > 0) this.flyIn(cam, dt);
+    else this.introFrame = null;
   }
 
-  /** Day-start crane shot: starts high in front of the player over the roofs and
-   * sweeps round and down to the normal follow position. */
-  private flyIn(cam: THREE.PerspectiveCamera, yaw: number, dt: number): void {
+  /** Day-start fly-in (intro.ts): planned from the district on its first frame, it
+   * settles into wherever the follow camera is by the end. */
+  private flyIn(cam: THREE.PerspectiveCamera, dt: number): void {
+    if (!this.introPlan) this.introPlan = planIntro(this.target.x, this.target.z, this.mapW, this.mapH, (x, z) => this.heightAt(x, z));
     this.intro = Math.max(0, this.intro - dt);
-    const e = introEase(1 - this.intro / INTRO_SECONDS);
-    const fx = cam.position.x - this.target.x;
-    const fz = cam.position.z - this.target.z;
-    const endR = Math.hypot(fx, fz);
-    const endA = Math.atan2(fz, fx);
-    const a = endA + Math.PI * 0.9 * (1 - e);
-    const r = 30 + (endR - 30) * e;
-    const y = 24 + (cam.position.y - 24) * e;
-    cam.position.set(this.target.x + Math.cos(a) * r, y, this.target.z + Math.sin(a) * r);
-    // Look ahead of the player early on, settling on them.
-    const ahead = 10 * (1 - e);
-    cam.lookAt(this.target.x + Math.sin(yaw) * ahead, this.target.y + 0.35 * e, this.target.z - Math.cos(yaw) * ahead);
+    const t = INTRO_LENGTH - this.intro;
+    const f = sampleIntro(this.introPlan, t, {
+      pos: [cam.position.x, cam.position.y, cam.position.z],
+      look: [this.followLook.x, this.followLook.y, this.followLook.z],
+      fov: this.fov,
+    });
+    cam.position.set(f.pos[0], f.pos[1], f.pos[2]);
+    cam.lookAt(f.look[0], f.look[1], f.look[2]);
+    cam.rotateZ(f.roll);
+    this.introFrame = this.intro > 0 ? f : null;
+  }
+
+  /** Seconds since the fly-in began (for timed events like the pigeons). */
+  get introTime(): number {
+    return this.introPlan && this.intro > 0 ? INTRO_LENGTH - this.intro : -1;
+  }
+
+  get plan(): IntroPlan | null {
+    return this.introPlan;
   }
 
   startIntro(): void {
-    this.intro = INTRO_SECONDS;
+    this.intro = INTRO_LENGTH;
+    this.introPlan = null;
+  }
+
+  skipIntro(): void {
+    this.intro = 0;
+    this.introFrame = null;
   }
 
   /** yaw rounded to the nearest whole turn (overhead always looks north). */
