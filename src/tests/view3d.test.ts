@@ -74,7 +74,7 @@ import { actLimbs, blinking, vendorAct } from '../render/three/chars';
 import { cookTint, dishModelKey } from '../render/three/food3d';
 import { followK, introEase } from '../render/three/camera3p';
 import { clampPhoto, focusDistance, photoFileName } from '../render/three/photo';
-import { MOON_DIR, sunDirection } from '../render/three/sky';
+import { MOON_DIR, atmosphere, sunDirection, sunTransmittance } from '../render/three/sky';
 import { neonLevel } from '../render/three/tex';
 import { swayOffset } from '../render/three/wind';
 import { dequantize } from '../render/three/kit';
@@ -318,6 +318,35 @@ describe('quantized kit', () => {
     expect(g.getAttribute('color').getZ(0)).toBeCloseTo(128 / 255, 6);
     expect(g.userData.quant).toBeUndefined();
     expect(g.boundingBox?.max.x).toBeCloseTo(6, 4);
+  });
+});
+
+describe('physically based sky', () => {
+  const up = new THREE.Vector3(0, 1, 0);
+  const afternoon = sunDirection(15.5);
+  const sunset = sunDirection(18.0);
+
+  it('the afternoon zenith is blue, and the horizon is paler than it', () => {
+    const z = atmosphere(up, afternoon);
+    expect(z.b).toBeGreaterThan(z.g);
+    expect(z.g).toBeGreaterThan(z.r);
+    const h = atmosphere(new THREE.Vector3(1, 0.02, 0).normalize(), afternoon);
+    // Paler = less saturated: red/blue ratio closer to 1 at the horizon.
+    expect(h.r / h.b).toBeGreaterThan(z.r / z.b);
+  });
+
+  it('the sun reddens as it sinks', () => {
+    const hi = sunTransmittance(afternoon);
+    const lo = sunTransmittance(sunset);
+    expect(hi.b / hi.r).toBeGreaterThan(0.7);
+    expect(lo.b / lo.r).toBeLessThan(hi.b / hi.r);
+    expect(lo.r).toBeGreaterThan(lo.b);
+  });
+
+  it('the sky goes dark once the sun is well below the horizon', () => {
+    const day = atmosphere(up, afternoon);
+    const below = atmosphere(up, new THREE.Vector3(-1, -0.25, 0).normalize());
+    expect(below.r + below.g + below.b).toBeLessThan((day.r + day.g + day.b) * 0.05);
   });
 });
 
