@@ -210,3 +210,121 @@ const CLIPS: Record<ClipName, ClipDef> = {
 
 /** Actions that drive the legs too (everything else keeps walking or standing). */
 const FULL_BODY = new Set<ClipName>(['dance', 'sit']);
+
+// ---------------------------------------------------------------- baking
+
+/** Baked frames per loop. */
+export const FRAMES = 48;
+
+interface Baked {
+  period: number;
+  /** FRAMES x CHANNELS values; NaN where the clip doesn't drive a channel. */
+  data: Float32Array;
+}
+
+function catmull(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t2 * t);
+}
+
+function bake(def: ClipDef): Baked {
+  const data = new Float32Array(FRAMES * CHANNELS).fill(Number.NaN);
+  for (const [name, keys] of Object.entries(def.keys) as [Channel, number[]][]) {
+    const ch = CH[name];
+    const n = keys.length;
+    for (let f = 0; f < FRAMES; f++) {
+      const u = (f / FRAMES) * n;
+      const i = Math.floor(u);
+      const k = (j: number) => keys[(((i + j) % n) + n) % n] as number;
+      data[f * CHANNELS + ch] = n === 1 ? k(0) : catmull(k(-1), k(0), k(1), k(2), u - i);
+    }
+  }
+  return { period: def.period, data };
+}
+
+/** Every clip, baked: 11 clips x 48 frames x 15 channels (about 32 KB). */
+export const BAKED: Record<ClipName, Baked> = Object.fromEntries(Object.entries(CLIPS).map(([k, d]) => [k, bake(d)])) as Record<ClipName, Baked>;
+
+/** Write clip `name` at loop position u (0..1, wraps) into out, blended by weight w over
+ * what's already there; channels the clip doesn't drive are left alone. */
+export function sampleClip(name: ClipName, u: number, out: Pose, w = 1): Pose {
+  const { data } = BAKED[name];
+  const x = (((u % 1) + 1) % 1) * FRAMES;
+  const f0 = Math.floor(x) % FRAMES;
+  const f1 = (f0 + 1) % FRAMES;
+  const t = x - Math.floor(x);
+  for (let c = 0; c < CHANNELS; c++) {
+    const a = data[f0 * CHANNELS + c] as number;
+    if (Number.isNaN(a)) continue;
+    const v = a + ((data[f1 * CHANNELS + c] as number) - a) * t;
+    out[c] = w >= 1 ? v : (out[c] as number) + (v - (out[c] as number)) * w;
+  }
+  return out;
+}
+
+/** What to play for one character this frame. */
+export interface PoseSpec {
+  /** Action on top of walking / standing (or the whole body, for dance and sit). */
+  act?: ClipName;
+  /** Seconds, for the idle and the action (staggered by `phase`). */
+  t: number;
+  phase?: number;
+  /** Gait cycle position (cycles; 1 = two steps) and how much the character is walking:
+   * 0 standing .. 1 a normal walk .. ~1.4 hurrying. */
+  gait?: number;
+  walk?: number;
+}
+
+const walkScratch = new Float32Array(CHANNELS);
+const lowerScratch = new Float32Array(4);
+
+/** The pose for a spec, before any crossfade from a previous action. */
+export function poseAt(spec: PoseSpec, out: Pose = new Float32Array(CHANNELS)): Pose {
+  const t = spec.t + (spec.phase ?? 0);
+  const act = spec.act;
+  out.fill(0);
+  if (act === 'sit') {
+    sampleClip('sit', t / BAKED.sit.period, out);
+    return out;
+  }
+  // Lower body: standing idle, faded into the walk by how much the character walks.
+  sampleClip('idle', t / BAKED.idle.period, out);
+  const walk = Math.max(0, spec.walk ?? 0);
+  if (walk > 0.001) {
+    const w = Math.min(1, walk);
+    const s = walkScratch;
+    sampleClip('walk', spec.gait ?? 0, s);
+    // Longer strides swing the limbs further; the knee and the bounce grow less.
+    const amp = Math.min(1.35, walk);
+    for (let c = 0; c < CHANNELS; c++) {
+      const k = c === CH.kneeL || c === CH.kneeR || c === CH.bob || c === CH.shift || c === CH.roll ? 0.6 + 0.4 * amp : c === CH.lean || c === CH.nod ? 1 : amp;
+      out[c] = (out[c] as number) + ((s[c] as number) * k - (out[c] as number)) * w;
+    }
+  }
+  if (act && act !== 'idle' && act !== 'walk') {
+    // Actions hold the arms and chest; while walking the legs keep going.
+    const keepLegs = !FULL_BODY.has(act);
+    if (keepLegs) lowerScratch.set(out.subarray(0, 4));
+    sampleClip(act, t / BAKED[act].period, out);
+    if (keepLegs) out.set(lowerScratch, 0);
+  }
+  return out;
+}
+
+/** Blend weight of a new action `age` seconds after it starts (eased, 0.3 s). */
+export function fadeIn(age: number): number {
+  const x = Math.max(0, Math.min(1, age / 0.3));
+  return x * x * (3 - 2 * x);
+}
+
+/** Steps per metre-ish: step length (m) for a walking speed (m/s). Longer steps when
+ * walking faster, like people do; the gait phase then advances by distance covered, so
+ * the feet don't slide. */
+export function stepLength(speed: number): number {
+  return Math.max(0.4, Math.min(0.95, 0.35 + 0.22 * speed));
+}
+
+/** Stride weight (0..~1.35) for a walking speed: limbs swing further on longer steps. */
+export function strideFor(speed: number): number {
+  return Math.min(1.35, stepLength(speed) / 0.6);
+}
