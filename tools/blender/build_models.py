@@ -196,6 +196,72 @@ def chr_bag(b):
         b.box(0.06, 0.03, 0.08, 0.26 - t * 0.5, -0.15, 0.1 + t * 0.48, "#4A4A4A")
 
 
+# ---- Skinned body (one mesh, smooth elbows / knees / shoulders / hips) --------------
+# The game skins it on the GPU from a fixed 10-bone skeleton (chars.ts, SKEL: keep the
+# numbers in step). Each vertex carries "_skin" = (boneA + 16 * region, boneB, weight of B):
+# bones  0 root (hips)  1 thigh L  2 shin L  3 thigh R  4 shin R  5 upper arm L  6 forearm L
+#        7 upper arm R  8 forearm R  9 chest (leans and twists at the waist; carries the
+#        arms)       (L = +X, the character's left; it faces -Y)
+# regions 0 skin  1 shirt  2 pants  3 shoes  4 forearm (sleeve or skin)  5 shin (pants or skin)
+# so one mesh wears short or long sleeves, shorts or trousers, tinted per instance.
+SKIN = "_skin"
+ROOT, THIGH_L, SHIN_L, THIGH_R, SHIN_R, UARM_L, FARM_L, UARM_R, FARM_R, CHEST = range(10)
+R_SKIN, R_SHIRT, R_PANTS, R_SHOE, R_FOREARM, R_SHIN = range(6)
+SK_HIP_X, SK_HIP_Z, SK_KNEE_Z, SK_SH_X, SK_SH_Z, SK_ELBOW_Z = 0.115, 0.8, 0.44, 0.33, 1.33, 1.05
+SK_CHEST_Z, SK_NECK_Z = 0.95, 1.4  # chest pivot (waist) and neck, where the head parts sit
+
+
+def _ring(cx, z, a, c, n=8, cy=0.0):
+    """Rounded-box cross-section (counter-clockwise seen from above)."""
+    pts = []
+    for i in range(n):
+        t = (i + 0.5) / n * 2 * math.pi
+        ct, st = math.cos(t), math.sin(t)
+        pts.append((cx + a * math.copysign(abs(ct) ** 0.6, ct), cy + c * math.copysign(abs(st) ** 0.6, st), z))
+    return pts
+
+
+def _loft(b, rings, region, col=WHITE, cap_bottom=True, cap_top=True):
+    """Join rings (bottom to top: (z, a, c, cx, cy, boneA, boneB, w)) into a smooth tube."""
+    lay = b.bm.verts.layers.float_vector.get(SKIN) or b.bm.verts.layers.float_vector.new(SKIN)
+    mi = b._mi(col)
+    vr = []
+    for z, a, c, cx, cy, ba, bb, w in rings:
+        vs = [b.bm.verts.new(p) for p in _ring(cx, z, a, c, cy=cy)]
+        for v in vs:
+            v[lay] = Vector((ba + 16 * region, bb, w))
+        vr.append(vs)
+    n = len(vr[0])
+
+    def face(vs, smooth=True):
+        f = b.bm.faces.new(vs)
+        f.material_index = mi
+        f.smooth = smooth
+
+    for r0, r1 in zip(vr, vr[1:]):
+        for i in range(n):
+            j = (i + 1) % n
+            face((r0[i], r0[j], r1[j], r1[i]))
+    if cap_bottom:
+        face(vr[0][::-1], False)
+    if cap_top:
+        face(vr[-1], False)
+
+
+def _weigh(b, start, ba, bb, w, region):
+    """Skin every vertex made since `start` (e.g. a bevelled box) to one bone pair."""
+    lay = b.bm.verts.layers.float_vector.get(SKIN) or b.bm.verts.layers.float_vector.new(SKIN)
+    b.bm.verts.ensure_lookup_table()
+    for v in b.bm.verts[start:]:
+        v[lay] = Vector((ba + 16 * region, bb, w))
+
+
+def _blend(z, z0, z1):
+    """0 at z0 .. 1 at z1 (smooth)."""
+    t = max(0.0, min(1.0, (z - z0) / (z1 - z0)))
+    return t * t * (3 - 2 * t)
+
+
 CHAR_MODELS = [
     ("chr_head", chr_head, (0, 0, NECK_Z)),
     ("chr_blink", chr_blink, (0, 0, NECK_Z)),
