@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { cameraRelative, yawForDir } from '../render/three/camera3p';
+import { DETAIL_SIZE, LAYER, detailData, layerForTile } from '../render/three/groundDetail';
+import { Tile } from '../world/tiles';
 import { charLook, pedName, shopName, stallName } from '../render/three/names3d';
 
 describe('street camera movement', () => {
@@ -248,6 +250,41 @@ describe('physically based kit and sky', () => {
     expect(MOON_DIR.length()).toBeCloseTo(1, 6);
   });
 });
+
+describe('street surface detail', () => {
+  const N = DETAIL_SIZE;
+  const data = detailData();
+  const at = (layer: number, x: number, y: number, ch: number) => data[(layer * N * N + y * N + x) * 4 + ch] as number;
+
+  it('builds five RGBA layers', () => {
+    expect(data.length).toBe(N * N * 4 * 5);
+  });
+
+  it('each layer tiles without a seam', () => {
+    for (let layer = 0; layer < 5; layer++) {
+      for (const ch of [0, 1]) {
+        let seam = 0;
+        let inner = 0;
+        for (let i = 0; i < N; i++) {
+          seam += Math.abs(at(layer, N - 1, i, ch) - at(layer, 0, i, ch)) + Math.abs(at(layer, i, N - 1, ch) - at(layer, i, 0, ch));
+          inner += Math.abs(at(layer, N / 2 - 1, i, ch) - at(layer, N / 2, i, ch)) + Math.abs(at(layer, i, N / 2 - 1, ch) - at(layer, i, N / 2, ch));
+        }
+        // The wrap edge is no rougher than any other neighbouring pair (allow for joints).
+        expect(seam).toBeLessThanOrEqual(inner * 2.5 + N * 2);
+      }
+    }
+  });
+
+  it('maps each tile to its surface', () => {
+    expect(layerForTile(Tile.ASPHALT)).toBe(LAYER.asphalt);
+    expect(layerForTile(Tile.CROSSWALK)).toBe(LAYER.asphalt);
+    expect(layerForTile(Tile.SIDEWALK)).toBe(LAYER.pavers);
+    expect(layerForTile(Tile.FLOOR_WOOD)).toBe(LAYER.wood);
+    expect(layerForTile(Tile.FLOOR_TILE)).toBe(LAYER.ceramic);
+    expect(layerForTile(Tile.TENT_FLOOR)).toBe(LAYER.concrete);
+  });
+});
+
 describe('quantized kit', () => {
   it('declares KHR_mesh_quantization and stores positions as int16 with a scale', () => {
     const buf = readFileSync(new URL('../../public/models/kit.glb', import.meta.url));
