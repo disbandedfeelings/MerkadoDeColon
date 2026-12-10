@@ -17,6 +17,20 @@ export interface Limbs {
   /** Extra body lift (m). */
   bob: number;
 }
+/** The skeleton (metres, model space: faces +Z, y up). Must match chr_body in
+ * build_models.py (SK_*). L = +X is the character's left. */
+export const SKEL = {
+  hipX: 0.115,
+  hipY: 0.8,
+  kneeY: 0.44,
+  chestY: 0.95,
+  neckY: 1.4,
+  shoulderX: 0.33,
+  shoulderY: 1.33,
+  elbowY: 1.05,
+  upperArm: 0.28,
+  forearmGrip: 0.33,
+};
 
 /** Arm and leg angles for an action at time t (s); `phase` staggers characters. */
 export function actLimbs(act: Act, t: number, swing: number, phase = 0): Limbs {
@@ -87,6 +101,102 @@ export interface CharDraw {
   blink?: boolean;
   /** Far away: skip hats, hair, bags and blinks (fewer instances). */
   far?: boolean;
+}
+
+// ---------------------------------------------------------------- GPU skinning
+
+/** Per-vertex skin data from the kit: (boneA + 16 * region, boneB, weight of B). */
+export const SKIN_ATTR = '_skin';
+/** Per-instance joint angles: thigh L/R, knee L/R | upper arm L/R, elbow L/R. */
+const LEGS_ATTR = 'aLegs';
+const ARMS_ATTR = 'aArms';
+/** Per-instance chest lean, twist and roll. */
+const SPINE_ATTR = 'aSpine';
+
+const SKIN_HEAD = /* glsl */ `
+attribute vec3 ${SKIN_ATTR};
+attribute vec4 ${LEGS_ATTR};
+attribute vec4 ${ARMS_ATTR};
+attribute vec3 ${SPINE_ATTR};
+// Rotation about X through a pivot at height y (all joints sit on z = 0).
+mat4 skRot(float a, float y) {
+  float c = cos(a); float s = sin(a);
+  return mat4(1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, y - c * y, -s * y, 1.0);
+}
+// Chest: lean (about X), roll (about Z), then twist (about Y), through the waist.
+mat4 skChest() {
+  float c = cos(${SPINE_ATTR}.y); float s = sin(${SPINE_ATTR}.y);
+  mat4 tw = mat4(c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0);
+  float rc = cos(${SPINE_ATTR}.z); float rs = sin(${SPINE_ATTR}.z);
+  mat4 rl = mat4(rc, rs, 0.0, 0.0, -rs, rc, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+  mat4 up = mat4(1.0); up[3].y = ${SKEL.chestY.toFixed(3)};
+  mat4 down = mat4(1.0); down[3].y = -${SKEL.chestY.toFixed(3)};
+  return up * tw * rl * down * skRot(${SPINE_ATTR}.x, ${SKEL.chestY.toFixed(3)});
+}
+mat4 skBone(float id) {
+  if (id < 0.5) return mat4(1.0);
+  if (id > 8.5) return skChest();
+  if (id < 2.5) { mat4 t = skRot(${LEGS_ATTR}.x, ${SKEL.hipY.toFixed(3)}); return id < 1.5 ? t : t * skRot(${LEGS_ATTR}.z, ${SKEL.kneeY.toFixed(3)}); }
+  if (id < 4.5) { mat4 t = skRot(${LEGS_ATTR}.y, ${SKEL.hipY.toFixed(3)}); return id < 3.5 ? t : t * skRot(${LEGS_ATTR}.w, ${SKEL.kneeY.toFixed(3)}); }
+  if (id < 6.5) { mat4 t = skChest() * skRot(${ARMS_ATTR}.x, ${SKEL.shoulderY.toFixed(3)}); return id < 5.5 ? t : t * skRot(${ARMS_ATTR}.z, ${SKEL.elbowY.toFixed(3)}); }
+  mat4 t = skChest() * skRot(${ARMS_ATTR}.y, ${SKEL.shoulderY.toFixed(3)}); return id < 7.5 ? t : t * skRot(${ARMS_ATTR}.w, ${SKEL.elbowY.toFixed(3)});
+}
+float skRegion() { return floor((${SKIN_ATTR}.x + 0.5) / 16.0); }
+// Linear blend of the vertex's two bones. Geometry without skin data reads zeros: bone 0,
+// weight 0, which is the identity, so this is safe on any material.
+mat4 skMatrix() {
+  float a = ${SKIN_ATTR}.x - 16.0 * skRegion();
+  return skBone(a) * (1.0 - ${SKIN_ATTR}.z) + skBone(${SKIN_ATTR}.y) * ${SKIN_ATTR}.z;
+}
+`;
+
+/** Make a material skin chr_body (and leave everything else as it was). Works on lit,
+ * depth and normal materials; chains any onBeforeCompile it already has. With tint, it
+ * also colours the body by region from per-instance colours. */
+export function patchSkinning<T extends THREE.Material>(mat: T, tint = false): T {
+  const prev = mat.onBeforeCompile.bind(mat);
+  const prevKey = mat.customProgramCacheKey.bind(mat);
+  (mat as unknown as { defaultAttributeValues: Record<string, number[]> }).defaultAttributeValues = {
+    ...((mat as unknown as { defaultAttributeValues?: Record<string, number[]> }).defaultAttributeValues ?? {}),
+    [SKIN_ATTR]: [0, 0, 0],
+    [LEGS_ATTR]: [0, 0, 0, 0],
+    [ARMS_ATTR]: [0, 0, 0, 0],
+    [SPINE_ATTR]: [0, 0, 0],
+  };
+  mat.onBeforeCompile = (sh, r) => {
+    prev(sh, r);
+    let head = SKIN_HEAD;
+    let tintBody = '';
+    if (tint) {
+      head += `
+attribute vec3 aSkinCol;
+attribute vec3 aShirtCol;
+attribute vec3 aPantsCol;
+attribute vec4 aExtra; // shoe r g b packed as luma-ish grey + long sleeves + long trousers
+varying vec3 vTint;
+varying float vRough;`;
+      tintBody = `
+  {
+    float reg = skRegion();
+    vec3 shoe = vec3(aExtra.x);
+    if (aExtra.x > 1.5) shoe = vec3(0.12, 0.2, 0.32) * (aExtra.x - 1.5); // blue tsinelas
+    vTint = reg < 0.5 ? aSkinCol : reg < 1.5 ? aShirtCol : reg < 2.5 ? aPantsCol : reg < 3.5 ? shoe
+      : reg < 4.5 ? mix(aSkinCol, aShirtCol, aExtra.y) : mix(aSkinCol, aPantsCol, aExtra.z);
+    bool bare = reg < 0.5 || (reg > 3.5 && reg < 4.5 && aExtra.y < 0.5) || (reg > 4.5 && aExtra.z < 0.5);
+    vRough = bare ? 0.55 : reg > 2.5 && reg < 3.5 ? 0.5 : 0.88;
+  }`;
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vTint;\nvarying float vRough;')
+        .replace('#include <color_fragment>', '#include <color_fragment>\n  diffuseColor.rgb *= vTint;')
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = vRough;');
+    }
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', `#include <common>\n${head}`)
+      .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n  objectNormal = mat3(skMatrix()) * objectNormal;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\n  transformed = (skMatrix() * vec4(transformed, 1.0)).xyz;${tintBody}`);
+  };
+  mat.customProgramCacheKey = () => `${prevKey()}|skin${tint ? 't' : ''}`;
+  return mat;
 }
 
 type PartId = 'head' | 'blink' | 'hair_0' | 'hair_1' | 'hair_2' | 'hat_fedora' | 'hat_cap' | 'hat_salakot' | 'hat_bandana' | 'torso' | 'apron' | 'bag' | 'sleeve' | 'hand' | 'leg';
