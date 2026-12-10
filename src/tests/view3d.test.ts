@@ -505,3 +505,83 @@ describe('skinned characters', () => {
   });
 });
 
+describe('motion clips', () => {
+  it('every baked clip loops without a jump', () => {
+    for (const [name, clip] of Object.entries(BAKED) as [ClipName, (typeof BAKED)[ClipName]][]) {
+      for (let c = 0; c < CHANNELS; c++) {
+        const first = clip.data[c] as number;
+        const last = clip.data[(FRAMES - 1) * CHANNELS + c] as number;
+        if (Number.isNaN(first)) continue;
+        let step = 0;
+        for (let f = 1; f < FRAMES; f++) step = Math.max(step, Math.abs((clip.data[f * CHANNELS + c] as number) - (clip.data[(f - 1) * CHANNELS + c] as number)));
+        // Wrapping from the last frame to the first is no bigger than any other step.
+        expect(Math.abs(first - last), `${name} channel ${c}`).toBeLessThanOrEqual(step + 1e-6);
+      }
+    }
+  });
+
+  it('the walk is a mirror: the left leg plays the right half a cycle later', () => {
+    let corr = 0;
+    for (let g = 0; g < 1; g += 0.05) {
+      const a = poseAt({ t: 0, gait: g, walk: 1 });
+      const b = poseAt({ t: 0, gait: g + 0.5, walk: 1 });
+      expect(a[CH.legL]).toBeCloseTo(b[CH.legR] as number, 2);
+      expect(a[CH.kneeL]).toBeCloseTo(b[CH.kneeR] as number, 2);
+      corr += (a[CH.armR] as number) * (a[CH.legR] as number);
+    }
+    // Over the cycle, each arm swings against the leg on its side.
+    expect(corr).toBeLessThan(0);
+  });
+
+  it('actions fade in, and strides lengthen with speed', () => {
+    expect(fadeIn(0)).toBe(0);
+    expect(fadeIn(0.15)).toBeCloseTo(0.5, 2);
+    expect(fadeIn(1)).toBe(1);
+    expect(stepLength(2)).toBeGreaterThan(stepLength(1));
+    expect(stepLength(1.3)).toBeGreaterThan(0.55);
+    expect(stepLength(1.3)).toBeLessThan(0.75);
+  });
+
+  it('start and stop one-shots begin and end at rest', () => {
+    for (const name of ['start', 'stop'] as const) {
+      const { period } = BAKED_SHOTS[name];
+      for (const age of [0, period - 1e-4, period + 1]) {
+        const p = addShot(name, age, new Float32Array(CHANNELS));
+        for (const v of p) expect(Math.abs(v)).toBeLessThan(0.01);
+      }
+      // ...and actually move in between.
+      const mid = addShot(name, period * 0.3, new Float32Array(CHANNELS));
+      expect(Math.abs(mid[CH.lean] as number)).toBeGreaterThan(0.03);
+    }
+  });
+
+  it('the hips sway over the standing foot', () => {
+    // Right foot planted at mid-stance (a quarter cycle): pelvis to the right (-X), left
+    // hip dipping; half a cycle later the other way.
+    const r = poseAt({ t: 0, gait: 0.25, walk: 1 });
+    const l = poseAt({ t: 0, gait: 0.75, walk: 1 });
+    expect(r[CH.shift]).toBeLessThan(-0.01);
+    expect(r[CH.roll]).toBeLessThan(0);
+    expect(l[CH.shift]).toBeGreaterThan(0.01);
+    expect(l[CH.roll]).toBeGreaterThan(0);
+  });
+
+  it('a character switching action blends over instead of snapping', async () => {
+    const { CharacterBatch } = await import('../render/three/chars');
+    const kit = { version: 0, solid: new THREE.MeshLambertMaterial(), part: () => null };
+    const batch = new CharacterBatch(kit as unknown as ConstructorParameters<typeof CharacterBatch>[0]);
+    const draw = (act: 'idle' | 'wave', t: number) => {
+      batch.begin();
+      const c = { id: 'x', x: 0, y: 0, yaw: 0, bob: 0, seated: false, look: charLook(1), act, t };
+      batch.add(c);
+      batch.end();
+      return batch.poseOf(c)[CH.armR] as number;
+    };
+    const before = draw('idle', 1);
+    const start = draw('wave', 1.05);
+    const later = draw('wave', 1.5);
+    expect(Math.abs(start - before)).toBeLessThan(0.3);
+    expect(later).toBeLessThan(-2.4);
+  });
+});
+
