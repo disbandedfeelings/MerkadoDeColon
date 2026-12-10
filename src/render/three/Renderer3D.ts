@@ -17,7 +17,9 @@ import { signalAt } from '../../sim/ambient';
 import { patienceFrac } from '../../sim/customer';
 import type { Sim } from '../../sim/sim';
 import type { Customer, Vec2 } from '../../types';
-import { District, Light, PAL, TILE } from '../../world/tiles';
+import { DISTRICT_NAMES, District, Light, PAL, TILE } from '../../world/tiles';
+import { Flock } from './birds';
+import { IntroOverlay } from './intro';
 import { Particles } from '../particles';
 import type { Ghost, WorldRenderer } from '../types';
 import { GRILL_CATEGORIES } from '../soundscape';
@@ -194,6 +196,10 @@ export class Renderer3D implements WorldRenderer {
   private bokeh: BokehPass;
   private gtao: GTAOPass;
   private photoCam = new PhotoCamera();
+  /** Pigeons for the fly-in, and its letterbox / title overlay. */
+  private flock = new Flock();
+  private introOverlay = new IntroOverlay();
+  private birdsLaunched = false;
   private photoOn = false;
   private photoFov = 50;
   private photoExposure = 1.05;
@@ -312,6 +318,7 @@ export class Renderer3D implements WorldRenderer {
     this.scene.add(this.dyn);
     this.chars = new CharacterBatch(this.kit);
     this.scene.add(this.chars.group);
+    this.scene.add(this.flock.group);
     this.foods = new FoodBatch(this.kit);
     this.scene.add(this.foods.group, this.smoke.points, this.steam.points, this.rainFx.lines, this.fireworks.sparks.points);
     this.sprites = new SpritePool(this.dyn);
@@ -401,7 +408,7 @@ export class Renderer3D implements WorldRenderer {
   }
 
   skipIntro(): void {
-    this.cam3.intro = 0;
+    this.cam3.skipIntro();
   }
 
   private csm: CSM;
@@ -532,6 +539,8 @@ export class Renderer3D implements WorldRenderer {
     this.built?.dispose();
     this.eatery?.dispose();
     this.chars.dispose();
+    this.flock.dispose();
+    this.introOverlay.dispose();
     this.foods.dispose();
     this.smoke.dispose();
     this.steam.dispose();
@@ -605,6 +614,7 @@ export class Renderer3D implements WorldRenderer {
     this.time += frameDt;
     this.lastDt = frameDt;
     this.particles.update(frameDt);
+    this.flock.update(frameDt);
     for (const p of this.popups) {
       p.life -= frameDt;
       p.y -= frameDt * 0.8;
@@ -634,11 +644,24 @@ export class Renderer3D implements WorldRenderer {
     // Once per page load, the first street frame opens with a fly-in over the roofs.
     if (!introPlayed && this.kit.ready && !this.photoOn) {
       introPlayed = true;
-      if (!this.cam3.overhead) this.cam3.startIntro();
+      if (!this.cam3.overhead) {
+        this.cam3.startIntro();
+        this.birdsLaunched = false;
+      }
     }
+    this.cam3.fov = st.fov ?? 58;
     if (this.photoOn) this.photoCam.apply(this.camera);
     else this.cam3.update(this.camera, px, py, frameDt, sx, sy);
-    const fov = this.photoOn ? this.photoFov : (st.fov ?? 58);
+    // The fly-in: pigeons off the roof on cue, the lens, bars and title card.
+    const intro = this.photoOn ? null : this.cam3.introFrame;
+    const plan = this.cam3.plan;
+    if (intro && plan && !this.birdsLaunched && this.cam3.introTime >= plan.birds.t) {
+      this.birdsLaunched = true;
+      const [bx, by, bz] = plan.birds.at;
+      this.flock.launch(bx, by, bz, plan.birds.dir[0], plan.birds.dir[1], 42, sim.clock.day);
+    }
+    this.introOverlay.update(intro, `${DISTRICT_NAMES[d.id]} · Day ${sim.clock.day}`);
+    const fov = this.photoOn ? this.photoFov : (intro?.fov ?? st.fov ?? 58);
     if (fov !== this.camera.fov) {
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
@@ -858,8 +881,15 @@ export class Renderer3D implements WorldRenderer {
     this.fireworks.sparks.points.visible = !indoor;
 
     // Depth of field focuses on what sits in the middle of the photo.
-    this.bokeh.enabled = this.photoOn && this.photoBlur > 0.01;
-    if (this.bokeh.enabled) {
+    // ...and during the fly-in (on High), a focus pull held on you.
+    const introDof = !this.photoOn && this.cam3.introFrame && this.quality >= 3 ? this.cam3.introFrame.dof : 0;
+    this.bokeh.enabled = (this.photoOn && this.photoBlur > 0.01) || introDof > 0.02;
+    if (this.bokeh.enabled && introDof > 0.02) {
+      const u = this.bokeh.uniforms as Record<string, THREE.IUniform<number>>;
+      (u.focus as THREE.IUniform<number>).value = Math.hypot(this.camera.position.x - px, this.camera.position.y - 1.2, this.camera.position.z - py);
+      (u.aperture as THREE.IUniform<number>).value = 0.0016 * introDof;
+      (u.maxblur as THREE.IUniform<number>).value = 0.007 * introDof;
+    } else if (this.bokeh.enabled) {
       this.camera.getWorldDirection(this.fwd);
       const focus = focusDistance(this.camera.position, this.fwd, (x, z) => {
         const tx = Math.floor(x);
@@ -1322,8 +1352,9 @@ export class Renderer3D implements WorldRenderer {
       return { x: s.x, y: s.y, k: Math.min(3, Math.max(0.4, 9 / dist)) };
     });
 
-    // Name tags: grey pills over the people near you, shrinking and fading with distance.
-    if (!this.customizeOpen)
+    // Name tags: grey pills over the people near you, shrinking and fading with distance
+    // (not over the fly-in).
+    if (!this.customizeOpen && !this.cam3.introFrame)
       for (const t of this.tags) {
         const dist = Math.hypot(t.x - cp.x, 2 - cp.y, t.y - cp.z);
         if (dist > TAG_RANGE) continue;
