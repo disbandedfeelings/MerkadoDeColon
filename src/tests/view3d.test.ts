@@ -75,6 +75,7 @@ import { clampPhoto, focusDistance, photoFileName } from '../render/three/photo'
 import { MOON_DIR, sunDirection } from '../render/three/sky';
 import { neonLevel } from '../render/three/tex';
 import { swayOffset } from '../render/three/wind';
+import { dequantize } from '../render/three/kit';
 import * as THREE from 'three';
 
 /** Each top-level kit model -> the attribute names used by its meshes. */
@@ -247,3 +248,39 @@ describe('physically based kit and sky', () => {
     expect(MOON_DIR.length()).toBeCloseTo(1, 6);
   });
 });
+describe('quantized kit', () => {
+  it('declares KHR_mesh_quantization and stores positions as int16 with a scale', () => {
+    const buf = readFileSync(new URL('../../public/models/kit.glb', import.meta.url));
+    const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(12, true);
+    const j = JSON.parse(new TextDecoder().decode(buf.subarray(20, 20 + len))) as {
+      extensionsRequired?: string[];
+      accessors: { componentType: number }[];
+      meshes: { primitives: { attributes: Record<string, number>; extras?: { quant?: Record<string, number> } }[] }[];
+    };
+    expect(j.extensionsRequired).toContain('KHR_mesh_quantization');
+    for (const m of j.meshes)
+      for (const p of m.primitives) {
+        expect(j.accessors[p.attributes.POSITION as number]?.componentType).toBe(5122);
+        expect(p.extras?.quant?.POSITION).toBeGreaterThan(0);
+      }
+  });
+
+  it('dequantize restores floats from scaled and normalized integers', () => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Int16Array([32767, -32767, 100]), 3));
+    g.setAttribute('normal', new THREE.BufferAttribute(new Int8Array([0, 127, -127]), 3, true));
+    g.setAttribute('color', new THREE.BufferAttribute(new Uint8Array([255, 0, 128, 255]), 4, true));
+    g.userData.quant = { POSITION: 6 / 32767 };
+    dequantize(g);
+    const p = g.getAttribute('position');
+    expect(p.array).toBeInstanceOf(Float32Array);
+    expect(p.getX(0)).toBeCloseTo(6, 4);
+    expect(p.getY(0)).toBeCloseTo(-6, 4);
+    expect(g.getAttribute('normal').getY(0)).toBeCloseTo(1, 6);
+    expect(g.getAttribute('normal').getZ(0)).toBeCloseTo(-1, 6);
+    expect(g.getAttribute('color').getZ(0)).toBeCloseTo(128 / 255, 6);
+    expect(g.userData.quant).toBeUndefined();
+    expect(g.boundingBox?.max.x).toBeCloseTo(6, 4);
+  });
+});
+
