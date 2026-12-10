@@ -44,6 +44,26 @@ Tags on each item: **[Code]** TypeScript/three.js change · **[Blender]** change
 > **Second wave (2026-12-09):** #47 (per-tile street surfaces: asphalt, pavers, concrete, wood planks and glazed tile, generated in code at 128 texels per metre with roughness and normal detail), #48 (puddles that spread as the street soaks, mirror the street and ripple in the rain), #58 (interior-mapped lit windows: each shows a room with walls, floor, ceiling lamp, furniture and curtains), #90 in part (wispy noise-shaped smoke and steam; AO no longer prints outlines through smoke) and #16 in part (shadow box centred ahead of the camera, 4096 on High, texel-snapped so edges don't crawl; true cascades still to do).
 >
 > **Third wave (2026-12-10):** #46 (kit quantized with KHR_mesh_quantization, 5.5 MB -> 3.2 MB, no decoder or new dependency; meshopt/Draco would go further but need a decoder), #16 (true cascaded shadows: three cascades to 110 m via three's CSM, chained after each material's own shader patches), #25 (physically based sky: Rayleigh + Mie single scattering in a lookup table refreshed as the sun moves, driving the dome, the haze colour and the sun disc colour; the palette still owns night and rain). The environment map now refreshes only when the sky's light changes. Still open from the top 12: #77 rigged characters.
+>
+> **Characters (2026-12-10):** #77, the skinned half. One low-poly body (`chr_body`, about 1.2k triangles) replaces the torso, sleeve, hand and leg boxes. It is built in Blender with per-vertex skin weights over a 9-bone skeleton (hips, knees, shoulders, elbows) and skinned on the GPU by an instanced vertex shader, so the whole crowd's bodies are still one draw call. Each instance carries its joint angles, skin, shirt, trouser and shoe colours, and sleeve and trouser length. It also carries a height and build from its look, which covers part of #79. Every action now has elbow and knee bends, and props stay in the hand. The skeleton lives in code and in the Blender script, not as a glTF armature, and the poses are still procedural. Head, hair, hats, apron and bag stay rigid parts.
+>
+> **Characters, second pass (2026-12-10):** the rest of #77 and most of #83.
+> - **Motion clips:** walk, idle, sit, fan, chop, wave, eat, carry, umbrella, dance and drum are hand-keyed (`render/three/clips.ts`). They are baked at startup into a table of 48 frames per loop: 11 clips × 13 channels, about 27 KB, the same data a vertex-animation texture would hold. Each character samples the table every frame.
+> - **Upper body:** the skeleton gains a chest bone (lean and twist at the waist, carrying the arms) and a neck. The head, hair and hats turn and nod on the neck, and the apron rides on the chest.
+> - **Walk:** an eight-key gait cycle with heel strike, knee fold after toe-off, arm swing, chest counter-twist and bounce. The idle breathes, shifts weight and looks around.
+> - **Blending:** a new action fades in over 0.3 s. Walking and standing blend by how fast someone moves.
+> - **No foot sliding (#83):** the gait advances by distance covered, and step length grows with speed.
+> - **Glances:** vendors and passers-by turn their heads toward you when you're near.
+> - **CPU, not GPU:** the table is sampled on the CPU and sent as per-instance joint angles, so props can find the hands. A real GPU texture lookup only pays off at thousands of characters; at 300 it would save well under a millisecond.
+> - **Cost:** about 5 µs per character on the CPU (1.2 ms for 300), and about 0.3 ms on the GPU for 28 bodies.
+> - **Since then:** start and stop one-shots (layered on the pose when someone sets off or stops) and hip sway (pelvis shift and roll, with the chest rolling back against it) are in, which completes #83.
+>
+> **Intro (2026-12-10):** the day-start fly-in is now a 10 s single take, planned from the district's layout:
+> - a low dolly down the street, with shallow depth of field on you;
+> - a crane over the roofs looking back along the market as a flock of pigeons takes off (new instanced `birds.ts`) and the title card plays;
+> - a swoop that lands on the follow camera.
+>
+> It adds banking, lens changes, letterbox bars and a fade from black. The HUD and name tags hide while it plays.
 
 1. **#1** Restore MSAA under post-processing (S, free-ish)
 2. **#13** Image-based lighting with an HDRI (S)
