@@ -52,3 +52,13 @@ if (res.status !== 0 || !summary) {
   process.exit(res.status || 1);
 }
 console.log(JSON.parse(summary.slice(8)));
+// Quantize the fresh kit (about 40% smaller; the game unpacks it on load).
+if (models) {
+  const glb = args[args.indexOf('--glb') + 1];
+  const packed = spawnSync(process.execPath, [join(here, 'pack-glb.mjs'), glb], { cwd: root, encoding: 'utf8' });
+  process.stdout.write(packed.stdout ?? '');
+  if (packed.status !== 0) {
+    console.error(packed.stderr);
+    process.exit(packed.status || 1);
+  }
+}
