@@ -198,6 +198,72 @@ void main() {
   #include <colorspace_fragment>
 }`;
 
+const lutVert = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}`;
+
+const lutFrag = /* glsl */ `
+#define PI 3.141592653589793
+uniform float uSunY;
+varying vec2 vUv;
+const float R_EARTH = ${R_EARTH.toFixed(1)};
+const float R_ATMO = ${R_ATMO.toFixed(1)};
+const vec3 BETA_R = vec3(${BETA_R.map((b) => b.toExponential(3)).join(', ')});
+const float BETA_M = ${BETA_M.toExponential(3)};
+float exitDist(vec3 p, vec3 d, float r) {
+  float b = dot(p, d);
+  float c = dot(p, p) - r * r;
+  float h = b * b - c;
+  return h < 0.0 ? -1.0 : -b + sqrt(h);
+}
+// Single scattering, ${VIEW_STEPS} view x ${LIGHT_STEPS} light samples (same as atmosphere() in TS).
+vec3 atmosphere(vec3 dir, vec3 sd) {
+  vec3 d = normalize(vec3(dir.x, max(0.01, dir.y), dir.z));
+  vec3 o = vec3(0.0, R_EARTH + 2.0, 0.0);
+  float seg = exitDist(o, d, R_ATMO) / ${VIEW_STEPS.toFixed(1)};
+  float mu = dot(d, sd);
+  float phR = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+  float g = ${MIE_G.toFixed(2)};
+  float phM = 3.0 / (8.0 * PI) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+  float odR = 0.0; float odM = 0.0;
+  vec3 sumR = vec3(0.0); vec3 sumM = vec3(0.0);
+  for (int i = 0; i < ${VIEW_STEPS}; i++) {
+    vec3 p = o + d * (seg * (float(i) + 0.5));
+    float hh = length(p) - R_EARTH;
+    float dR = exp(-hh / ${H_R.toFixed(1)}) * seg;
+    float dM = exp(-hh / ${H_M.toFixed(1)}) * seg;
+    odR += dR; odM += dM;
+    float sl = exitDist(p, sd, R_ATMO) / ${LIGHT_STEPS.toFixed(1)};
+    float lR = 0.0; float lM = 0.0; bool lit = true;
+    for (int j = 0; j < ${LIGHT_STEPS}; j++) {
+      float hl = length(p + sd * (sl * (float(j) + 0.5))) - R_EARTH;
+      if (hl < 0.0) { lit = false; break; }
+      lR += exp(-hl / ${H_R.toFixed(1)}) * sl;
+      lM += exp(-hl / ${H_M.toFixed(1)}) * sl;
+    }
+    if (!lit) continue;
+    vec3 att = exp(-(BETA_R * (odR + lR) + BETA_M * 1.1 * (odM + lM)));
+    sumR += att * dR; sumM += att * dM;
+  }
+  return ${SKY_SUN.toFixed(1)} * (sumR * BETA_R * phR + sumM * BETA_M * phM);
+}
+
+void main() {
+  // Sun at bearing 0 (towards +z); this texel's view direction at its bearing / elevation.
+  vec3 sd = vec3(0.0, uSunY, sqrt(max(0.0, 1.0 - uSunY * uSunY)));
+  float phi = vUv.x * PI;
+  float el = vUv.y * vUv.y * 0.5 * PI;
+  vec3 d = vec3(sin(phi) * cos(el), sin(el), cos(phi) * cos(el));
+  gl_FragColor = vec4(atmosphere(d, sd), 1.0);
+}`;
+
+/** Lookup-table size: bearings x elevations. */
+const LUT_W = 128;
+const LUT_H = 64;
+
 export class Sky {
   readonly mesh: THREE.Mesh;
   readonly horizon = new THREE.Color();
@@ -212,6 +278,13 @@ export class Sky {
   private pmrem: THREE.PMREMGenerator | null = null;
   private envTarget: THREE.WebGLRenderTarget | null = null;
   private envAge = Infinity;
+  // The physically scattered clear sky, ray-marched into a small table when the sun moves.
+  private lut = new THREE.WebGLRenderTarget(LUT_W, LUT_H, { type: THREE.HalfFloatType, depthBuffer: false });
+  private lutMat = new THREE.ShaderMaterial({ uniforms: { uSunY: { value: 0 } }, vertexShader: lutVert, fragmentShader: lutFrag, depthTest: false, depthWrite: false });
+  private lutQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.lutMat);
+  private lutCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private lutSunY = NaN;
+  private envSig: number[] = [];
 
   constructor() {
     this.u = {
@@ -223,10 +296,19 @@ export class Sky {
       uMoon: { value: MOON_DIR.clone() },
       uSunCol: { value: new THREE.Color() },
       uNight: { value: 0 },
+      uPhys: { value: 0 },
+      uSkyLut: { value: null },
       uTime: { value: 0 },
       uGlow: { value: 0 },
       uCover: { value: 0 },
     };
+    this.lut.texture.minFilter = THREE.LinearFilter;
+    this.lut.texture.magFilter = THREE.LinearFilter;
+    this.lut.texture.generateMipmaps = false;
+    this.lut.texture.wrapS = THREE.ClampToEdgeWrapping;
+    this.lut.texture.wrapT = THREE.ClampToEdgeWrapping;
+    this.u.uSkyLut!.value = this.lut.texture;
+    this.lutQuad.frustumCulled = false;
     const mat = new THREE.ShaderMaterial({ uniforms: this.u, vertexShader: vert, fragmentShader: frag, side: THREE.BackSide, depthWrite: false, fog: false });
     const geo = new THREE.SphereGeometry(200, 32, 16);
     this.mesh = new THREE.Mesh(geo, mat);
@@ -271,6 +353,7 @@ export class Sky {
   /** Re-render the sky into a prefiltered environment map every few seconds (the colours
    * follow the clock slowly). Returns the current map. */
   environment(gl: THREE.WebGLRenderer, dt: number, force = false): THREE.Texture | null {
+    this.refreshLut(gl);
     this.envAge += dt;
     if (!force && this.envTarget && this.envAge < 4) return this.envTarget.texture;
     this.envAge = 0;
@@ -281,7 +364,25 @@ export class Sky {
     return this.envTarget.texture;
   }
 
+  /** Re-march the clear-sky table when the sun has moved enough to matter. */
+  private refreshLut(gl: THREE.WebGLRenderer): void {
+    const sy = (this.u.uSun!.value as THREE.Vector3).y;
+    if (Math.abs(sy - this.lutSunY) < 0.002) return;
+    this.lutSunY = sy;
+    (this.lutMat.uniforms.uSunY as THREE.IUniform<number>).value = sy;
+    const prev = gl.getRenderTarget();
+    const auto = gl.autoClear;
+    gl.autoClear = false;
+    gl.setRenderTarget(this.lut);
+    gl.render(this.lutQuad, this.lutCam);
+    gl.setRenderTarget(prev);
+    gl.autoClear = auto;
+  }
+
   dispose(): void {
+    this.lut.dispose();
+    this.lutMat.dispose();
+    this.lutQuad.geometry.dispose();
     this.mesh.geometry.dispose();
     (this.mesh.material as THREE.Material).dispose();
     this.envTarget?.dispose();
