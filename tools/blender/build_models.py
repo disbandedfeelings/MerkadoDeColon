@@ -4,9 +4,10 @@ Merkado de Colon - Blender 3D kit (public/models/kit.glb).  Run:  npm run models
   blender -b --factory-startup --python-exit-code 1 -P tools/blender/build_models.py -- --glb public/models/kit.glb
 
 Street-level kit for the third-person view:
-  * blocky characters as separate parts (head, hair, torso, sleeve, hand, leg, hats,
-    apron, bag), built white so the game tints each instance with skin / shirt /
-    pants / hair colours. Each part's node sits on its pivot (neck, hip, shoulder).
+  * characters: one skinned body (chr_body, per-vertex "_skin" bone weights the game
+    skins on the GPU) plus rigid parts (head, hair, hats, apron, bag; the old torso,
+    sleeve, hand and leg boxes stay as a fallback), built white so the game tints each
+    instance with skin / shirt / pants / hair colours. Rigid parts sit on their pivots.
   * open wooden booths, glowing signboards, square market parasols with a warm bulb,
     parol stars and paper lanterns, the district banner on poles.
   * 1 m x 3 m building facade modules (walls, glass, shopfront, shutter, cornice,
@@ -262,7 +263,42 @@ def _blend(z, z0, z1):
     return t * t * (3 - 2 * t)
 
 
+def chr_body(b):
+    """One low-poly body: torso, arms, hands, legs and shoes, about 1.2k triangles."""
+    # Hips / shorts waistband and the shirt over it.
+    _loft(b, [(z, a, c, 0, 0, ROOT, ROOT, 0) for z, a, c in ((0.74, 0.215, 0.125), (0.82, 0.228, 0.13), (0.9, 0.225, 0.126))], R_PANTS)
+    # The shirt bends at the waist: hips below 0.9 m, chest above 1.1 m.
+    _loft(b, [(z, a, c, 0, cy, ROOT, CHEST, _blend(z, 0.88, 1.1)) for z, a, c, cy in (
+        (0.86, 0.245, 0.142, 0), (0.94, 0.236, 0.135, 0), (1.04, 0.228, 0.13, -0.005), (1.16, 0.25, 0.142, -0.012),
+        (1.27, 0.255, 0.14, -0.008), (1.34, 0.232, 0.128, 0), (1.39, 0.15, 0.1, 0.005), (1.42, 0.08, 0.07, 0.01))], R_SHIRT)
+    for side, thigh, shin, uarm, farm in ((1, THIGH_L, SHIN_L, UARM_L, FARM_L), (-1, THIGH_R, SHIN_R, UARM_R, FARM_R)):
+        hx, sx = side * SK_HIP_X, side * SK_SH_X
+        # Thigh (always trousers / shorts), tucked into the hips at the top.
+        _loft(b, [(z, a, c, hx, 0, ROOT, thigh, 1 - 0.5 * _blend(z, 0.76, 0.86)) if z > 0.7 else (z, a, c, hx, 0, thigh, shin, 0.15 * (1 - _blend(z, 0.46, 0.5)))
+                  for z, a, c in ((0.48, 0.084, 0.094), (0.56, 0.09, 0.1), (0.66, 0.098, 0.11), (0.76, 0.104, 0.116), (0.86, 0.1, 0.11))], R_PANTS)
+        # Knee to ankle: trouser leg or bare shin; the knee blends thigh -> shin.
+        _loft(b, [(z, a, c, hx, cy, thigh, shin, 1 - _blend(z, 0.36, 0.52)) for z, a, c, cy in (
+            (0.09, 0.056, 0.06, 0), (0.18, 0.065, 0.07, 0.005), (0.3, 0.076, 0.086, 0.01), (0.38, 0.078, 0.086, 0.004),
+            (0.42, 0.08, 0.088, 0), (0.46, 0.081, 0.09, 0), (0.5, 0.082, 0.091, 0))], R_SHIN)
+        # Shoe (front is -Y), with a lighter sole.
+        k = nverts(b)
+        bbox(b, 0.125, 0.27, 0.095, hx, -0.045, 0.0, WHITE, 0.02)
+        b.box(0.128, 0.273, 0.022, hx, -0.045, 0.0, "#D0D0D0")
+        _weigh(b, k, shin, shin, 0, R_SHOE)
+        # Upper arm (sleeve) with a rounded shoulder; it follows the arm, blending into the
+        # torso right at the top.
+        _loft(b, [(z, a, c, sx, 0, CHEST, uarm, 1 - 0.5 * _blend(z, 1.34, 1.42)) for z, a, c in (
+            (1.11, 0.084, 0.09), (1.18, 0.082, 0.088), (1.26, 0.083, 0.09), (1.34, 0.08, 0.088), (1.39, 0.066, 0.075), (1.42, 0.04, 0.048))], R_SHIRT)
+        # Forearm (bare, or the rest of a long sleeve); the elbow blends upper arm -> forearm.
+        _loft(b, [(z, a, c, sx, 0, uarm, farm, 1 - _blend(z, 0.98, 1.12)) for z, a, c in (
+            (0.8, 0.052, 0.056), (0.9, 0.06, 0.064), (0.97, 0.064, 0.068), (1.01, 0.066, 0.07), (1.05, 0.068, 0.072), (1.09, 0.07, 0.074), (1.13, 0.07, 0.074))], R_FOREARM)
+        # Hand: flat (palm facing in), slightly cupped forward.
+        _loft(b, [(z, a, c, sx, cy, farm, farm, 0) for z, a, c, cy in (
+            (0.64, 0.026, 0.045, -0.012), (0.69, 0.034, 0.06, -0.008), (0.75, 0.038, 0.062, -0.004), (0.83, 0.045, 0.054, 0))], R_SKIN)
+
+
 CHAR_MODELS = [
+    ("chr_body", chr_body, (0, 0, 0)),
     ("chr_head", chr_head, (0, 0, NECK_Z)),
     ("chr_blink", chr_blink, (0, 0, NECK_Z)),
     ("chr_hair_0", lambda b: chr_hair(b, 0), (0, 0, NECK_Z)),
